@@ -3,8 +3,8 @@
 **Machine:** 4-core Intel Xeon @ 2.1 GHz cloud VM (no SMT), Linux.
 **Toolchain:** Rust 1.97, `codegen-units = 1`, thin LTO. rayon 1.12.
 Both runtimes use their default global pool of 4 threads. This is a shared
-VM whose speed drifts by 10–15% between sessions, so every table below comes
-from a single run, and differences under ~5% are noise.
+VM whose speed drifts by 10–15% between runs, so every table below comes
+from a single run, and differences under about 10% are noise.
 
 ## Timing (criterion, median)
 
@@ -12,16 +12,31 @@ from a single run, and differences under ~5% are noise.
 
 | Benchmark | sequential | rayon | looma | looma vs rayon |
 |---|---:|---:|---:|---:|
-| sum 1k `u64` | 117 ns | 31.5 µs | 3.60 µs | **8.8x faster** |
-| sum 100k `u64` | 12.7 µs | 41.5 µs | 7.24 µs | **5.7x faster** |
-| sum 10M `u64` | 3.50 ms | 797 µs | 764 µs | 1.04x (memory-bound) |
-| map 1k `f32` in place | 3.39 µs | 31.2 µs | 6.16 µs | **5.1x faster** |
-| map 1M `f32` in place | 3.35 ms | 920 µs | 913 µs | 1.01x (memory-bound) |
-| skewed work, 20k items | | 811 µs | 802 µs | 1.01x |
-| batch of 64 tasks | | 86.4 µs (`scope`) | 36.6 µs (`run_all`) | **2.4x faster** |
-| `join` of two 1M sums | | 463 µs | 422 µs | 1.10x faster |
-| recursive `join`, fib(30), cutoff 20 | | 954 µs | 856 µs | **1.11x faster** |
-| recursive `join`, fib(30), cutoff 10 | | 1.06 ms | 960 µs | **1.10x faster** |
+| sum 1k `u64` | 124 ns | 40.0 µs | 4.90 µs | **8.2x faster** |
+| sum 100k `u64` | 19.4 µs | 47.4 µs | 11.6 µs | **4.1x faster** |
+| sum 10M `u64` | 3.35 ms | 944 µs | 1.00 ms | tie (memory-bound) |
+| map 1k `f32` in place | 3.81 µs | 35.7 µs | 6.16 µs | **5.8x faster** |
+| map 1M `f32` in place | 3.81 ms | 1.07 ms | 915 µs | 1.17x faster |
+| skewed work, 20k items | | 850 µs | 820 µs | tie |
+| batch of 64 tasks | | 104 µs (`scope`) | 39.5 µs (`run_all`) | **2.6x faster** |
+| `join` of two 1M sums | | 486 µs | 413 µs | 1.18x faster |
+| recursive `join`, fib(30), cutoff 20 | | 929 µs | 883 µs | tie |
+| recursive `join`, fib(30), cutoff 10 | | 982 µs | 1.01 ms | tie |
+
+The rows marked "tie" swap order from run to run. Two repeat runs of
+`sum 10M` gave rayon 858 and 860 µs against looma 877 and 798 µs; fib(30)
+with cutoff 10 gave rayon 1.00 and 1.13 ms against looma 897 and 953 µs.
+
+### Nested loops
+
+Row sums of a matrix: a parallel loop over rows with a parallel reduction
+inside each row (`par_iter` inside `par_iter` for rayon, `fold_reduce`
+inside `map_reduce` for looma).
+
+| Benchmark | sequential | rayon | looma | looma vs rayon |
+|---|---:|---:|---:|---:|
+| 256 rows x 4,096 (outer loop fills the cores) | 344 µs | 200 µs | 141 µs | **1.42x faster** |
+| 2 rows x 1,000,000 (only inner loops can) | 576 µs | 245 µs | 169 µs | **1.44x faster** |
 
 ### Deterministic reductions
 
@@ -31,10 +46,10 @@ not guarantee that.
 
 | Benchmark | rayon `sum` | looma `fold_reduce` | looma deterministic |
 |---|---:|---:|---:|
-| sum 100k `f64` | 51.9 µs | 22.5 µs | 25.5 µs |
-| sum 10M `f64` | 2.03 ms | 1.99 ms | 1.93 ms |
+| sum 100k `f64` | 60.5 µs | 23.3 µs | 24.9 µs |
+| sum 10M `f64` | 2.20 ms | 2.03 ms | 2.01 ms |
 
-Determinism costs about 13% on the small input and nothing measurable on
+Determinism costs about 7% on the small input and nothing measurable on
 the large one.
 
 ## CPU time and allocations
@@ -46,46 +61,49 @@ use the tables above for timing.
 
 | Workload | rayon CPU / call | looma CPU / call | rayon allocs / call | looma allocs / call |
 |---|---:|---:|---:|---:|
-| sum 1k `u64` | 91 µs | 13.4 µs | 0 | 0 |
-| sum 100k `u64` | 129 µs | 29.3 µs | 0 | 0 |
-| sum 10M `u64` | 4.06 ms | 3.31 ms | 0 | 0 |
-| map 1M `f32` in place | 3.84 ms | 3.51 ms | 0 | 0 |
-| skewed work, 20k items | 3.08 ms | 3.25 ms | 0 | 0 |
-| `join` of two 50k sums | 166 µs | 52.9 µs | 0 | 0 |
-| batch of 64 tasks | 148 µs | 35.0 µs | 64 | 0 |
+| sum 1k `u64` | 103 µs | 12.7 µs | 0 | 0 |
+| sum 100k `u64` | 157 µs | 31.5 µs | 0 | 0 |
+| sum 10M `u64` | 4.51 ms | 3.79 ms | 0 | 0 |
+| map 1M `f32` in place | 3.89 ms | 3.78 ms | 0 | 0 |
+| skewed work, 20k items | 3.39 ms | 3.13 ms | 0 | 0 |
+| `join` of two 50k sums | 128 µs | 43.1 µs | 0 | 0 |
+| batch of 64 tasks | 138 µs | 30.9 µs | 64 | 0 |
 
 A burst of 100 `sum 1k` calls from a cold pool, plus the idle tail until
-every thread is asleep again: **rayon 8.1 ms CPU, looma 2.9 ms CPU**.
+every thread is asleep again: **rayon 8.0 ms CPU, looma 1.7 ms CPU**.
 
 ## Two cores
 
 Pinned with `taskset -c 0,1`, both pools at 2 threads
 (`compare` example, so wall times are approximate):
 
-| Workload | rayon | looma |
-|---|---:|---:|
-| sum 1k `u64` | 20.2 µs | 1.3 µs |
-| sum 100k `u64` | 20.7 µs | 11.3 µs |
-| sum 10M `u64` | 2.27 ms | 2.05 ms |
-| map 1M `f32` in place | 1.76 ms | 1.75 ms |
-| skewed work, 20k items | 1.52 ms | 1.59 ms |
-| `join` of two 50k sums | 23.1 µs | 14.7 µs |
-| batch of 64 tasks | 40.5 µs | 11.2 µs |
+| Workload | rayon | looma | rayon CPU | looma CPU |
+|---|---:|---:|---:|---:|
+| sum 1k `u64` | 22.0 µs | 1.7 µs | 36.3 µs | 3.1 µs |
+| sum 100k `u64` | 19.2 µs | 10.0 µs | 36.6 µs | 18.3 µs |
+| sum 10M `u64` | 1.98 ms | 1.77 ms | 3.81 ms | 3.44 ms |
+| map 1M `f32` in place | 1.85 ms | 1.87 ms | 3.61 ms | 3.71 ms |
+| skewed work, 20k items | 1.71 ms | 1.55 ms | 3.36 ms | 3.08 ms |
+| `join` of two 50k sums | 24.2 µs | 10.9 µs | 42.9 µs | 20.9 µs |
+| batch of 64 tasks | 40.2 µs | 10.4 µs | 74.5 µs | 20.3 µs |
 
 ## Reading the results
 
 * **Small and medium loops** are where looma wins big: dispatch is one
   atomic increment, workers are usually still spinning, and nothing is
-  split recursively. It also uses 4–7x less CPU per call.
+  split recursively. It also uses 4–8x less CPU per call.
 * **Large memory-bound loops** are a tie: both saturate memory bandwidth.
-* **Skewed work** is a tie (within noise in both directions): range
-  stealing balances about as well as rayon's adaptive splitting.
+* **Skewed work** is a tie: range stealing balances about as well as
+  rayon's adaptive splitting.
+* **Nested loops** are about 1.4x faster than rayon here: the outer loop
+  uses range stealing, and inner loops split lazily, only when another
+  thread has actually taken the previous offer.
+* **Recursive `join`** is on par with rayon. Nested joins use bounded
+  per-thread Chase-Lev deques of stack jobs with randomized victim
+  selection, and stay allocation-free.
 * **Allocations:** rayon's `par_iter` and `join` don't allocate either;
   the difference shows up in task batches, where each `scope.spawn` boxes
   its closure.
-* **Recursive `join`** is about 10% faster than rayon: nested joins use
-  bounded per-thread Chase-Lev deques of stack jobs with randomized victim
-  selection, and stay allocation-free.
 * **Tiny loops are still faster sequentially.** Summing 1k integers takes
   about 120 ns on one core. No runtime can beat that, so keep a sequential
   path for very small inputs.
