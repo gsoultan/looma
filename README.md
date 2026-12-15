@@ -1,4 +1,4 @@
-# spindle
+# looma
 
 A zero-allocation data-parallel runtime for Rust, tuned for flat loops:
 lower dispatch latency and less CPU per call than a general work-stealing
@@ -8,7 +8,7 @@ scheduler.
 let data: Vec<u64> = (0..1_000_000).collect();
 
 // Fold contiguous pieces (vectorizable), then combine per-thread results.
-let sum = spindle::fold_reduce(
+let sum = looma::fold_reduce(
     0..data.len(),
     || 0u64,
     |acc, piece| acc + data[piece].iter().sum::<u64>(),
@@ -16,9 +16,9 @@ let sum = spindle::fold_reduce(
 );
 
 let mut values = vec![1.0f32; 1_000_000];
-spindle::for_each_mut(&mut values, |x| *x = x.mul_add(0.5, 1.0));
+looma::for_each_mut(&mut values, |x| *x = x.mul_add(0.5, 1.0));
 
-let (a, b) = spindle::join(|| 1 + 1, || "two");
+let (a, b) = looma::join(|| 1 + 1, || "two");
 ```
 
 ## API
@@ -51,7 +51,7 @@ bit-for-bit identical across runs, thread counts and thread budgets. Load
 is balanced by stealing whole subtrees, which never changes the tree.
 
 ```rust
-let total = spindle::map_reduce_deterministic(
+let total = looma::map_reduce_deterministic(
     0..values.len(), 4096, || 0.0f64, |i| values[i], |a, b| a + b,
 );
 ```
@@ -63,7 +63,7 @@ second pool and no extra threads. Threads outside the budget skip the round.
 
 ```rust
 // Leave two cores free for the audio thread.
-spindle::with_max_threads(2, || spindle::for_each_mut(&mut frame, shade));
+looma::with_max_threads(2, || looma::for_each_mut(&mut frame, shade));
 ```
 
 ### Live stats
@@ -75,7 +75,7 @@ atomics. Read them at any time with `pool.worker_stats(i)` and
 
 ## Design
 
-| Cost in a general scheduler | What spindle does instead |
+| Cost in a general scheduler | What looma does instead |
 |---|---|
 | Job objects and queues | The closure stays on the caller's stack; workers get one pointer to it. The caller works as participant 0. |
 | Deque push/pop per split | Each thread starts with one contiguous block and claims pieces from its front with an uncontended CAS on its own cache line. |

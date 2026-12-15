@@ -22,9 +22,9 @@ const DEFAULT_YIELDS: u32 = 4;
 /// Configures and builds a [`ThreadPool`].
 ///
 /// ```
-/// let pool = spindle::ThreadPool::builder().num_threads(4).build()?;
+/// let pool = looma::ThreadPool::builder().num_threads(4).build()?;
 /// assert_eq!(pool.num_threads(), 4);
-/// # Ok::<(), spindle::BuildError>(())
+/// # Ok::<(), looma::BuildError>(())
 /// ```
 #[derive(Clone, Debug)]
 #[must_use]
@@ -116,7 +116,7 @@ impl ThreadPoolBuilder {
         for index in 1..participants {
             let registry = Arc::clone(&pool.registry);
             let core = cores.get(index);
-            let mut thread = thread::Builder::new().name(format!("spindle-{index}"));
+            let mut thread = thread::Builder::new().name(format!("looma-{index}"));
             if let Some(bytes) = self.stack_size {
                 thread = thread.stack_size(bytes);
             }

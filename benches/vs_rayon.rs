@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-//! Criterion benchmarks comparing spindle with rayon and a sequential loop.
+//! Criterion benchmarks comparing looma with rayon and a sequential loop.
 //!
 //! Run with `cargo bench --bench vs_rayon`. Both runtimes use their global
 //! pool, sized to the number of available cores.
@@ -31,11 +31,11 @@ fn fib(n: u32) -> u64 {
 /// Sequential cutoff for the recursive benchmarks: below it, no `join`.
 /// 20 gives coarse tasks (about 180 joins for fib(30)); 10 gives fine ones
 /// (about 17,000 joins), which stresses per-join overhead.
-fn fib_spindle(n: u32, cutoff: u32) -> u64 {
+fn fib_looma(n: u32, cutoff: u32) -> u64 {
     if n < cutoff {
         return fib(n);
     }
-    let (a, b) = spindle::join(|| fib_spindle(n - 1, cutoff), || fib_spindle(n - 2, cutoff));
+    let (a, b) = looma::join(|| fib_looma(n - 1, cutoff), || fib_looma(n - 2, cutoff));
     a + b
 }
 
@@ -58,9 +58,9 @@ fn sum(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("rayon", len), &data, |b, data| {
             b.iter(|| black_box(data.par_iter().sum::<u64>()));
         });
-        group.bench_with_input(BenchmarkId::new("spindle", len), &data, |b, data| {
+        group.bench_with_input(BenchmarkId::new("looma", len), &data, |b, data| {
             b.iter(|| {
-                black_box(spindle::fold_reduce(
+                black_box(looma::fold_reduce(
                     0..data.len(),
                     || 0u64,
                     |acc, piece| acc + data[piece].iter().sum::<u64>(),
@@ -82,11 +82,11 @@ fn deterministic_sum(c: &mut Criterion) {
             b.iter(|| black_box(data.par_iter().sum::<f64>()));
         });
         group.bench_with_input(
-            BenchmarkId::new("spindle_fold_reduce", len),
+            BenchmarkId::new("looma_fold_reduce", len),
             &data,
             |b, data| {
                 b.iter(|| {
-                    black_box(spindle::fold_reduce(
+                    black_box(looma::fold_reduce(
                         0..data.len(),
                         || 0.0,
                         |acc, piece| acc + data[piece].iter().sum::<f64>(),
@@ -96,11 +96,11 @@ fn deterministic_sum(c: &mut Criterion) {
             },
         );
         group.bench_with_input(
-            BenchmarkId::new("spindle_deterministic", len),
+            BenchmarkId::new("looma_deterministic", len),
             &data,
             |b, data| {
                 b.iter(|| {
-                    black_box(spindle::fold_reduce_deterministic(
+                    black_box(looma::fold_reduce_deterministic(
                         0..data.len(),
                         8192,
                         || 0.0,
@@ -125,8 +125,8 @@ fn map_in_place(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("rayon", len), |b| {
             b.iter(|| data.par_iter_mut().for_each(|x| *x = x.mul_add(0.5, 1.0)));
         });
-        group.bench_function(BenchmarkId::new("spindle", len), |b| {
-            b.iter(|| spindle::for_each_mut(&mut data, |x| *x = x.mul_add(0.5, 1.0)));
+        group.bench_function(BenchmarkId::new("looma", len), |b| {
+            b.iter(|| looma::for_each_mut(&mut data, |x| *x = x.mul_add(0.5, 1.0)));
         });
     }
     group.finish();
@@ -146,9 +146,9 @@ fn skewed(c: &mut Criterion) {
             )
         });
     });
-    group.bench_function("spindle", |b| {
+    group.bench_function("looma", |b| {
         b.iter(|| {
-            black_box(spindle::map_reduce(
+            black_box(looma::map_reduce(
                 0..len,
                 || 0,
                 skewed_work,
@@ -173,14 +173,14 @@ fn batch(c: &mut Criterion) {
             });
         });
     });
-    group.bench_function("spindle_run_all", |b| {
+    group.bench_function("looma_run_all", |b| {
         b.iter(|| {
             let mut jobs = out.iter_mut().zip(&chunks);
             let mut tasks: [_; 64] = std::array::from_fn(|_| {
                 let (slot, chunk) = jobs.next().expect("64 chunks");
                 move || *slot = chunk.iter().sum()
             });
-            spindle::run_all(&mut tasks);
+            looma::run_all(&mut tasks);
         });
     });
     group.finish();
@@ -198,9 +198,9 @@ fn join(c: &mut Criterion) {
             ))
         });
     });
-    group.bench_function("flat/spindle", |b| {
+    group.bench_function("flat/looma", |b| {
         b.iter(|| {
-            black_box(spindle::join(
+            black_box(looma::join(
                 || left.iter().sum::<u64>(),
                 || right.iter().sum::<u64>(),
             ))
@@ -210,8 +210,8 @@ fn join(c: &mut Criterion) {
         group.bench_function(format!("recursive_fib30_cutoff{cutoff}/rayon"), |b| {
             b.iter(|| black_box(fib_rayon(30, cutoff)));
         });
-        group.bench_function(format!("recursive_fib30_cutoff{cutoff}/spindle"), |b| {
-            b.iter(|| black_box(fib_spindle(30, cutoff)));
+        group.bench_function(format!("recursive_fib30_cutoff{cutoff}/looma"), |b| {
+            b.iter(|| black_box(fib_looma(30, cutoff)));
         });
     }
     group.finish();

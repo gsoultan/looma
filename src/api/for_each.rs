@@ -12,13 +12,13 @@ impl ThreadPool {
     /// ```
     /// use std::sync::atomic::{AtomicU64, Ordering};
     ///
-    /// let pool = spindle::ThreadPool::builder().num_threads(2).build()?;
+    /// let pool = looma::ThreadPool::builder().num_threads(2).build()?;
     /// let total = AtomicU64::new(0);
     /// pool.for_each_index(0..100, |i| {
     ///     total.fetch_add(i as u64, Ordering::Relaxed);
     /// });
     /// assert_eq!(total.into_inner(), 4950);
-    /// # Ok::<(), spindle::BuildError>(())
+    /// # Ok::<(), looma::BuildError>(())
     /// ```
     pub fn for_each_index<F>(&self, range: Range<usize>, f: F)
     where
@@ -52,12 +52,12 @@ impl ThreadPool {
     ///
     /// ```
     /// let mut values = vec![1, 2, 3, 4];
-    /// spindle::ThreadPool::builder()
+    /// looma::ThreadPool::builder()
     ///     .num_threads(2)
     ///     .build()?
     ///     .for_each_mut(&mut values, |v| *v *= 10);
     /// assert_eq!(values, [10, 20, 30, 40]);
-    /// # Ok::<(), spindle::BuildError>(())
+    /// # Ok::<(), looma::BuildError>(())
     /// ```
     pub fn for_each_mut<T, F>(&self, items: &mut [T], f: F)
     where

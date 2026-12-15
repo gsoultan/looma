@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-//! # spindle
+//! # looma
 //!
 //! A data-parallel runtime built for throughput on flat loops: no heap
 //! allocation per call, no work-stealing deques, and idle threads that go
@@ -9,7 +9,7 @@
 //!
 //! ```
 //! let data: Vec<u64> = (0..1_000_000).collect();
-//! let sum = spindle::fold_reduce(
+//! let sum = looma::fold_reduce(
 //!     0..data.len(),
 //!     || 0u64,
 //!     |acc, piece| acc + data[piece].iter().sum::<u64>(),

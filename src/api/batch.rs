@@ -12,9 +12,9 @@ impl ThreadPool {
     /// ```
     /// let (mut a, mut b) = (0, String::new());
     /// let mut tasks: [&mut (dyn FnMut() + Send); 2] = [&mut || a = 42, &mut || b.push('x')];
-    /// spindle::ThreadPool::builder().num_threads(2).build()?.run_all(&mut tasks);
+    /// looma::ThreadPool::builder().num_threads(2).build()?.run_all(&mut tasks);
     /// assert_eq!((a, b.as_str()), (42, "x"));
-    /// # Ok::<(), spindle::BuildError>(())
+    /// # Ok::<(), looma::BuildError>(())
     /// ```
     pub fn run_all<F>(&self, tasks: &mut [F])
     where
