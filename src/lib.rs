@@ -111,7 +111,11 @@
 //!   default; without it the counters compile to nothing.
 //! * `affinity`: `ThreadPoolBuilder::pin_threads` pins each worker to a
 //!   core, and `ThreadPoolBuilder::pin_to_cores` confines the pool to the
-//!   cores you choose.
+//!   cores you choose (Linux, Android, Windows and macOS; a no-op
+//!   elsewhere).
+//!
+//! looma has no dependencies: the OS calls it needs are declared in the
+//! crate itself.
 //!
 //! ## How it works
 //!

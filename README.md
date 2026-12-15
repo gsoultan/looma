@@ -19,6 +19,8 @@ call than a general work-stealing scheduler.
 * **Early exit and cancellation.** `find_any`, `find_first`, `any`, `all`
   and a `CancelToken` stop every thread as soon as the answer is known.
 * **Less CPU.** Idle threads spin briefly, then sleep on a futex.
+* **No dependencies.** Only the standard library: the OS sleep, wake-up
+  and core-pinning calls are declared in the crate itself.
 * **Nested parallelism.** Loops, reductions and `join` can be called from
   inside each other and share the pool through work stealing.
 * **Deterministic reductions.** Bit-identical results for any thread
@@ -272,7 +274,8 @@ src/
 │   └── collect.rs    collect into Vec
 ├── pool/             the runtime
 │   ├── mod.rs        ThreadPool, the split/fold dispatch core, nested splitting
-│   ├── builder.rs    ThreadPoolBuilder, BuildError, core pinning
+│   ├── builder.rs    ThreadPoolBuilder, BuildError
+│   ├── affinity.rs   core pinning OS calls (`affinity` feature)
 │   ├── registry.rs   shared state, worker loop, submission sessions
 │   ├── job.rs        type-erased stack job reference
 │   ├── stack_job.rs  stealable stack job for nested calls
@@ -289,7 +292,7 @@ src/
     ├── latch.rs      completion latch
     ├── merge_slot.rs allocation-free result combining
     ├── spin.rs       spin/yield policy
-    └── futex.rs      OS wait-on-address wrapper
+    └── futex.rs      OS wait-on-address calls (futex, WaitOnAddress, __ulock)
 ```
 
 ## Limitations
@@ -345,7 +348,10 @@ feature).
   selection, alone and combined.
 * `cargo +nightly miri test --all-features --lib --test correctness --test
   panics --test nested_join --test nested_loops --test features --test par_iter`: checks the unsafe code (stack
-  jobs, stolen jobs, disjoint sub-slices, `UnsafeCell` protocols).
+  jobs, stolen jobs, disjoint sub-slices, `UnsafeCell` protocols). CI also
+  runs the library's tests under Miri on Windows, where Miri checks the
+  real `WaitOnAddress` calls; on Linux and macOS Miri cannot run the raw
+  OS calls, so there the portable fallback is checked instead.
 * `RUSTFLAGS="--cfg loom" cargo test --release --lib loom`: exhaustively
   model-checks the lock-free steal range and the job deque.
 * `cargo clippy --all-targets --all-features` with `clippy::pedantic` and
@@ -359,7 +365,7 @@ Bump `version` in `Cargo.toml`, add the release to `CHANGELOG.md`, merge to
 `main`, then push a matching tag:
 
 ```sh
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.1.1 && git push origin v0.1.1
 ```
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the

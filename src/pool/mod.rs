@@ -3,6 +3,8 @@
 
 //! The thread pool: construction, shutdown and the round-dispatch core.
 
+#[cfg(feature = "affinity")]
+mod affinity;
 mod builder;
 mod context;
 pub(crate) use context::with_current;
@@ -112,6 +114,8 @@ impl ThreadPool {
         let session = self.registry.begin(self);
         let mut base = range.start;
         while base < range.end {
+            // A no-op on 32-bit targets, where `MAX_ROUND == usize::MAX`.
+            #[allow(clippy::unnecessary_min_or_max)]
             let round = (range.end - base).min(sched::MAX_ROUND);
             let slots = session.slots(active);
             let grain = sched::partition(slots, round);
