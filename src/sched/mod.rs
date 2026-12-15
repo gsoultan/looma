@@ -40,6 +40,9 @@ const GRAINS_PER_PARTICIPANT: usize = 16;
 /// Splits `len` items into `slots.len()` contiguous blocks and stores them.
 ///
 /// Returns the grain size the participants should claim at a time.
+// The length check is always true on 32-bit targets, where `MAX_ROUND` is
+// `usize::MAX`.
+#[cfg_attr(target_pointer_width = "32", allow(clippy::absurd_extreme_comparisons))]
 pub(crate) fn partition(slots: &[CachePadded<StealRange>], len: usize) -> u32 {
     debug_assert!(len <= MAX_ROUND);
     let parts = slots.len();

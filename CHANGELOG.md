@@ -4,6 +4,30 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-15
+
+No dependencies: looma now builds from the standard library alone.
+
+### Changed
+
+- The sleep and wake-up calls are declared in the crate itself instead of
+  coming from `atomic-wait`: the `futex` system call on Linux and Android,
+  `WaitOnAddress` / `WakeByAddress*` on Windows, and `__ulock_wait` /
+  `__ulock_wake` on Apple targets. Other targets fall back to a fixed table
+  of `Mutex` + `Condvar` pairs, so they build and stay correct.
+- The `affinity` feature pins workers without `core_affinity`:
+  `sched_setaffinity` on Linux and Android, `SetThreadAffinityMask` on
+  Windows and `thread_policy_set` on macOS. On Linux it now only uses the
+  CPUs the process is allowed to run on.
+- `loom` is a development dependency only, so it no longer appears in the
+  crate's dependency list.
+
+### Added
+
+- CI fails if a dependency is added, checks that the crate builds for
+  FreeBSD, Android, iOS, 32-bit Linux and ARM Linux, and runs Miri on
+  Windows as well as Linux.
+
 ## [0.1.0] - 2026-12-15
 
 First release.
@@ -30,4 +54,5 @@ First release.
 - No heap allocation per parallel call, checked by a counting-allocator
   test; unsafe code checked with Miri, lock-free structures with loom.
 
+[0.1.1]: https://github.com/gsoultan/looma/releases/tag/v0.1.1
 [0.1.0]: https://github.com/gsoultan/looma/releases/tag/v0.1.0

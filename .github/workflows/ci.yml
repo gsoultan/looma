@@ -79,7 +79,12 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   miri:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # Windows runs the real WaitOnAddress calls under Miri; Linux runs
+        # the portable fallback (Miri rejects a hand-declared futex call).
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -89,6 +94,48 @@ jobs:
           toolchain: nightly
           components: miri
       - run: cargo miri test --all-features --lib --test correctness --test panics --test nested_join --test nested_loops --test features
+
+  # looma must build from the standard library alone.
+  no-deps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: No normal or build dependencies
+        run: |
+          deps=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[0].dependencies[] | select(.kind != "dev") | .name')
+          if [ -n "$deps" ]; then
+            echo "::error::looma must not depend on other crates; found: $(echo $deps)"
+            exit 1
+          fi
+
+  # Each OS path in src/sync/futex.rs and src/pool/affinity.rs compiles.
+  targets:
+    strategy:
+      matrix:
+        target:
+          - x86_64-unknown-freebsd
+          - aarch64-linux-android
+          - aarch64-apple-ios
+          - i686-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - x86_64-pc-windows-gnu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+          components: clippy
+      - run: cargo clippy --lib --all-features --target ${{ matrix.target }}
 
   loom:
     runs-on: ubuntu-latest
