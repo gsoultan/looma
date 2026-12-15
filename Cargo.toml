@@ -5,11 +5,27 @@ edition = "2024"
 rust-version = "1.85"
 authors = ["Gembit Soultan Shirazi <gembit.soultan@gmail.com>"]
 license = "MIT"
-description = "A zero-allocation data-parallel runtime: static chunking with range stealing and spin-then-park workers."
+description = "A zero-allocation data-parallel runtime: parallel loops, reductions and join with range stealing, nested work stealing and spin-then-park workers."
 repository = "https://github.com/gsoultan/looma"
+homepage = "https://github.com/gsoultan/looma"
+documentation = "https://docs.rs/looma"
 readme = "README.md"
 keywords = ["parallel", "thread-pool", "data-parallelism", "concurrency", "performance"]
-categories = ["concurrency"]
+categories = ["concurrency", "algorithms"]
+include = [
+    "/src",
+    "/tests",
+    "/benches",
+    "/examples",
+    "/README.md",
+    "/BENCHMARKS.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
