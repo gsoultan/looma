@@ -9,6 +9,20 @@ A zero-allocation data-parallel runtime for Rust: parallel loops,
 reductions and `join` with lower dispatch latency and less CPU per call
 than a general work-stealing scheduler.
 
+* **Zero allocation per call.** Jobs live on the caller's stack. A
+  counting-allocator test enforces it across every API.
+* **Fast dispatch.** Starting a parallel call is one atomic increment;
+  small and medium loops run 4–8x faster than on rayon.
+* **Less CPU.** Idle threads spin briefly, then sleep on a futex.
+* **Nested parallelism.** Loops, reductions and `join` can be called from
+  inside each other and share the pool through work stealing.
+* **Deterministic reductions.** Bit-identical results for any thread
+  count, even for floating-point sums.
+* **Thread budgets.** Cap the threads a region of code may use, without a
+  second pool.
+* **Live stats.** Optional per-thread counters for steals, items and idle
+  time.
+
 ## Benchmarks
 
 looma against rayon 1.12, both on their default global pool of 4 threads
@@ -47,12 +61,23 @@ cargo bench --bench vs_rayon           # criterion timings
 cargo run --release --example compare  # wall time, CPU time and allocations
 ```
 
-## Usage
+## Install
+
+```sh
+cargo add looma
+```
+
+or add it to `Cargo.toml`:
 
 ```toml
 [dependencies]
 looma = "0.1"
 ```
+
+Optional features: `stats` (live per-thread counters) and `affinity` (pin
+worker threads to cores). Requires Rust 1.85 or newer.
+
+## Quick start
 
 ```rust
 let data: Vec<u64> = (0..1_000_000).collect();
@@ -181,18 +206,34 @@ src/
     └── futex.rs      OS wait-on-address wrapper
 ```
 
-### Trade-offs
+## Limitations
 
-* **Nested calls share the enclosing call's threads.** A `join`, loop or
-  reduction inside a parallel closure pushes work onto a bounded,
-  preallocated per-thread deque that idle threads steal from. Nested loops
-  split lazily, so they cost little when every thread is already busy.
-  A nested `broadcast`, and a call on a different pool, run on the current
-  thread.
-* **One round at a time per pool.** Calls from different external threads
-  queue on a lock rather than interleave.
-* **`reduce` must be associative and commutative.** Pieces are combined in
-  whatever order threads finish.
+* **No parallel iterators.** The API is index ranges and slices with
+  closures, not rayon's `par_iter()` adapter chains. Porting iterator-heavy
+  code takes some rewriting.
+* **Compute only.** looma is for CPU-bound work. It has no async support
+  and closures should not block on I/O: a blocked thread holds up the
+  whole parallel call.
+* **One top-level call at a time per pool.** Calls from different external
+  threads queue on a lock rather than interleave. Calls nested inside a
+  parallel closure do run concurrently, through work stealing.
+* **A nested `broadcast`, or a call on a different pool** than the one
+  running the enclosing closure, runs on the current thread.
+* **`reduce` must be associative and commutative**, because pieces are
+  combined in whatever order threads finish. The deterministic variants
+  only need associativity.
+* **Large memory-bound loops and recursive `join` are on par with rayon**,
+  not faster. The wins are in dispatch cost, CPU use and nested loops.
+* **Tiny loops are still fastest sequentially.** Keep a sequential path
+  for inputs that take well under a microsecond.
+* **Deep recursion is bounded.** More than 1,024 pending nested joins on
+  one thread makes the deeper levels run sequentially.
+
+## looma and kinetio
+
+looma handles CPU-bound, data-parallel work. kinetio handles I/O. They
+solve different problems and are meant to be used together: do the I/O in
+kinetio and hand the heavy computation to looma.
 
 ## Verification
 
