@@ -36,14 +36,19 @@ impl ThreadPool {
     {
         if let Some(me) = self.current_participant() {
             let registry = self.registry();
-            return registry.stealing().join(me, registry.spin(), a, b);
+            return registry
+                .stealing()
+                .join(me, registry.spin(), registry.stats(), a, b);
         }
-        if self.parallelism() == 1 {
-            // Single-threaded pool, or nested inside another pool's round.
+        let active = self.parallelism();
+        if active == 1 {
+            // Single-threaded pool or budget, or nested in another pool.
             return (a(), b());
         }
         let job = JoinJob::new(a, b);
-        self.registry().begin().run(&|_| job.run_unclaimed());
+        self.registry()
+            .begin()
+            .run(active, true, &|_| job.run_unclaimed());
         job.into_results()
     }
 }

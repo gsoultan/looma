@@ -46,6 +46,15 @@
 //! outer call already occupies every thread, and this keeps the runtime
 //! simple and deadlock-free.
 //!
+//! ## More than rayon offers
+//!
+//! * [`map_reduce_deterministic`] and [`fold_reduce_deterministic`] give
+//!   bit-identical results for any thread count, even for floats.
+//! * [`with_max_threads`] caps the threads a region of code may use without
+//!   creating another pool.
+//! * The `stats` feature exposes live per-thread counters (steals, items,
+//!   idle time) through `ThreadPool::worker_stats`.
+//!
 //! ## Panics
 //!
 //! If a closure panics on any thread, the call waits for every thread to
@@ -57,17 +66,22 @@
 //! * `pool`: thread pool, worker loop, builder and global pool.
 //! * `sched`: static partitioning and range stealing.
 //! * `sync`: cache padding, epoch signal and latch built on futexes.
+//! * `stats`: live counters, compiled out unless the `stats` feature is on.
 
 mod api;
 mod pool;
 mod sched;
+mod stats;
 mod sync;
 
 pub use api::{
-    BroadcastContext, broadcast, fold_reduce, for_each, for_each_index, for_each_mut,
-    for_each_range, for_each_subslice_mut, join, map_reduce, run_all,
+    BroadcastContext, broadcast, fold_reduce, fold_reduce_deterministic, for_each, for_each_index,
+    for_each_mut, for_each_range, for_each_subslice_mut, join, map_reduce,
+    map_reduce_deterministic, run_all,
 };
-pub use pool::{BuildError, ThreadPool, ThreadPoolBuilder};
+pub use pool::{BuildError, ThreadPool, ThreadPoolBuilder, with_max_threads};
+#[cfg(feature = "stats")]
+pub use stats::WorkerStats;
 
 /// Number of threads in the global pool, creating it if necessary.
 #[must_use]

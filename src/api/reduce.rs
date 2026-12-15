@@ -83,6 +83,118 @@ impl ThreadPool {
     }
 }
 
+impl ThreadPool {
+    /// Like [`map_reduce`](Self::map_reduce), but the result is
+    /// **bit-for-bit reproducible**: identical across runs, thread counts,
+    /// thread budgets and scheduling, even for floating-point math.
+    ///
+    /// `range` is cut into fixed chunks of `chunk_len` items (the last may
+    /// be shorter). Each chunk is folded left to right from `identity()`,
+    /// and chunk results are combined with `reduce` in a fixed binary tree
+    /// whose shape depends only on `range.len()` and `chunk_len`. Work is
+    /// balanced by stealing whole subtrees, which never changes that shape.
+    ///
+    /// Because the combine order is fixed, `reduce` only needs to be
+    /// associative (not commutative) to match a sequential fold. Choose
+    /// `chunk_len` large enough to amortize scheduling (a few thousand
+    /// cheap items); `0` is treated as `1`.
+    ///
+    /// ```
+    /// let pool = spindle::ThreadPool::builder().num_threads(4).build()?;
+    /// let values: Vec<f32> = (0..100_000).map(|i| 1.0 / (i as f32 + 1.0)).collect();
+    /// let sum = |pool: &spindle::ThreadPool| {
+    ///     pool.map_reduce_deterministic(0..values.len(), 4096, || 0.0f32, |i| values[i], |a, b| a + b)
+    /// };
+    /// let one = spindle::ThreadPool::builder().num_threads(1).build()?;
+    /// assert_eq!(sum(&pool).to_bits(), sum(&one).to_bits());
+    /// # Ok::<(), spindle::BuildError>(())
+    /// ```
+    pub fn map_reduce_deterministic<T, Id, M, R>(
+        &self,
+        range: Range<usize>,
+        chunk_len: usize,
+        identity: Id,
+        map: M,
+        reduce: R,
+    ) -> T
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        M: Fn(usize) -> T + Sync,
+        R: Fn(T, T) -> T + Sync,
+    {
+        self.fold_reduce_deterministic(
+            range,
+            chunk_len,
+            &identity,
+            |acc, piece| piece.fold(acc, |acc, i| reduce(acc, map(i))),
+            &reduce,
+        )
+    }
+
+    /// Like [`fold_reduce`](Self::fold_reduce), but bit-for-bit
+    /// reproducible. `fold` receives exactly one fixed chunk at a time. See
+    /// [`map_reduce_deterministic`](Self::map_reduce_deterministic).
+    pub fn fold_reduce_deterministic<T, Id, F, R>(
+        &self,
+        range: Range<usize>,
+        chunk_len: usize,
+        identity: Id,
+        fold: F,
+        reduce: R,
+    ) -> T
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        F: Fn(T, Range<usize>) -> T + Sync,
+        R: Fn(T, T) -> T + Sync,
+    {
+        if range.is_empty() {
+            return identity();
+        }
+        let tree = ChunkTree {
+            pool: self,
+            chunk_len: chunk_len.max(1),
+            identity: &identity,
+            fold: &fold,
+            reduce: &reduce,
+        };
+        tree.reduce(range)
+    }
+}
+
+/// The fixed reduction tree of the deterministic reductions.
+struct ChunkTree<'a, Id, F, R> {
+    pool: &'a ThreadPool,
+    chunk_len: usize,
+    identity: &'a Id,
+    fold: &'a F,
+    reduce: &'a R,
+}
+
+impl<T, Id, F, R> ChunkTree<'_, Id, F, R>
+where
+    T: Send,
+    Id: Fn() -> T + Sync,
+    F: Fn(T, Range<usize>) -> T + Sync,
+    R: Fn(T, T) -> T + Sync,
+{
+    /// Reduces a non-empty, chunk-aligned `range`. The split point depends
+    /// only on the range and the chunk length, never on scheduling.
+    fn reduce(&self, range: Range<usize>) -> T {
+        let chunks = range.len().div_ceil(self.chunk_len);
+        if chunks <= 1 {
+            return (self.fold)((self.identity)(), range);
+        }
+        let mid = range.start + chunks / 2 * self.chunk_len;
+        let (left, right) = self.pool.join(
+            || self.reduce(range.start..mid),
+            || self.reduce(mid..range.end),
+        );
+        (self.reduce)(left, right)
+    }
+}
+
 /// Maps and reduces `range` on the global pool.
 ///
 /// See [`ThreadPool::map_reduce`].
@@ -107,4 +219,42 @@ where
     R: Fn(T, T) -> T + Sync,
 {
     global::get().fold_reduce(range, identity, fold, reduce)
+}
+
+/// Deterministic [`map_reduce`] on the global pool.
+///
+/// See [`ThreadPool::map_reduce_deterministic`].
+pub fn map_reduce_deterministic<T, Id, M, R>(
+    range: Range<usize>,
+    chunk_len: usize,
+    identity: Id,
+    map: M,
+    reduce: R,
+) -> T
+where
+    T: Send,
+    Id: Fn() -> T + Sync,
+    M: Fn(usize) -> T + Sync,
+    R: Fn(T, T) -> T + Sync,
+{
+    global::get().map_reduce_deterministic(range, chunk_len, identity, map, reduce)
+}
+
+/// Deterministic [`fold_reduce`] on the global pool.
+///
+/// See [`ThreadPool::fold_reduce_deterministic`].
+pub fn fold_reduce_deterministic<T, Id, F, R>(
+    range: Range<usize>,
+    chunk_len: usize,
+    identity: Id,
+    fold: F,
+    reduce: R,
+) -> T
+where
+    T: Send,
+    Id: Fn() -> T + Sync,
+    F: Fn(T, Range<usize>) -> T + Sync,
+    R: Fn(T, T) -> T + Sync,
+{
+    global::get().fold_reduce_deterministic(range, chunk_len, identity, fold, reduce)
 }

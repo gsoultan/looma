@@ -4,13 +4,14 @@
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::context::{self, NestedGuard};
 use super::job::JobRef;
 use super::stealing::Stealing;
 use crate::sched::StealRange;
+use crate::stats::{IdleTimer, Stats};
 use crate::sync::{CachePadded, CountLatch, EpochSignal, SpinPolicy};
 
 type PanicPayload = Box<dyn Any + Send + 'static>;
@@ -26,6 +27,9 @@ pub(crate) struct Registry {
     /// holding `submit` and while no worker is running a round; read by
     /// workers only between observing a new epoch and counting down.
     job: UnsafeCell<Option<JobRef>>,
+    /// Participants that take part in the current round (a prefix of all
+    /// participants, for per-call thread budgets). Published like `job`.
+    active: AtomicUsize,
     terminate: AtomicBool,
     /// First panic raised by a worker in the current round.
     panic: Mutex<Option<PanicPayload>>,
@@ -35,6 +39,7 @@ pub(crate) struct Registry {
     slots: Box<[CachePadded<StealRange>]>,
     /// Work stealing for nested `join` calls.
     stealing: Stealing,
+    stats: Stats,
     spin: SpinPolicy,
 }
 
@@ -59,6 +64,7 @@ impl Registry {
             signal: EpochSignal::default(),
             latch: CountLatch::default(),
             job: UnsafeCell::new(None),
+            active: AtomicUsize::new(participants),
             terminate: AtomicBool::new(false),
             panic: Mutex::new(None),
             submit: Mutex::new(()),
@@ -66,6 +72,7 @@ impl Registry {
                 .map(|_| CachePadded::new(StealRange::default()))
                 .collect(),
             stealing: Stealing::new(participants),
+            stats: Stats::new(participants),
             spin,
         }
     }
@@ -82,6 +89,10 @@ impl Registry {
             registry: self,
             _guard: lock(&self.submit),
         }
+    }
+
+    pub(crate) fn stats(&self) -> &Stats {
+        &self.stats
     }
 
     pub(crate) fn stealing(&self) -> &Stealing {
@@ -103,7 +114,9 @@ impl Registry {
         context::mark_worker_thread(self, index);
         let mut seen = 0;
         loop {
+            let idle = IdleTimer::start();
             seen = self.signal.wait_for_change(seen, self.spin);
+            self.stats.of(index).idle(idle);
             if self.terminate.load(Ordering::Acquire) {
                 return;
             }
@@ -111,6 +124,14 @@ impl Registry {
             // submitter's write of `job` is visible and, per the protocol on
             // `Registry::job`, not concurrent with this read.
             let job = unsafe { *self.job.get() };
+            // Relaxed: published together with `job` by the epoch.
+            let active = self.active.load(Ordering::Relaxed);
+            if index >= active {
+                // Outside this call's thread budget: sit the round out.
+                self.latch.count_down();
+                continue;
+            }
+            self.stats.of(index).round();
             if let Some(job) = job {
                 // SAFETY: the submitter keeps the closure alive until every
                 // worker has counted down, which we do only after this call.
@@ -122,7 +143,7 @@ impl Registry {
                 }
             }
             // Never unwinds: stolen jobs catch their own panics.
-            self.stealing.finish_and_help(index, self.spin);
+            self.stealing.finish_and_help(index, self.spin, &self.stats);
             self.latch.count_down();
         }
     }
@@ -143,18 +164,24 @@ pub(crate) struct Session<'r> {
 }
 
 impl Session<'_> {
-    /// The per-participant steal ranges, free to be reset for the next round.
-    pub(crate) fn slots(&self) -> &[CachePadded<StealRange>] {
-        &self.registry.slots
+    /// The steal ranges of the first `active` participants, free to be
+    /// reset for the next round.
+    pub(crate) fn slots(&self, active: usize) -> &[CachePadded<StealRange>] {
+        &self.registry.slots[..active]
     }
 
-    /// Runs `job(i)` once for every participant `i`, with `i == 0` on the
-    /// calling thread, and returns when all of them have finished.
+    /// Runs `job(i)` once for every participant `i` in `0..active`, with
+    /// `i == 0` on the calling thread, and returns when all of them have
+    /// finished. Participants at or above `active` do no work this round.
     ///
     /// If any participant panics, the first panic is resumed here after all
     /// participants have finished.
-    pub(crate) fn run<F: Fn(usize) + Sync>(&self, job: &F) {
+    ///
+    /// `expect_nested` says whether `job` is expected to call `join`; it
+    /// keeps participants that finish early around to steal nested jobs.
+    pub(crate) fn run<F: Fn(usize) + Sync>(&self, active: usize, expect_nested: bool, job: &F) {
         let registry = self.registry;
+        debug_assert!((1..=registry.participants()).contains(&active));
         let workers = u32::try_from(registry.participants() - 1)
             .expect("participant count is checked in Registry::new");
 
@@ -162,13 +189,17 @@ impl Session<'_> {
         // `latch.wait()`, so no worker is reading `job` (see `Registry::job`).
         unsafe { *registry.job.get() = Some(JobRef::new(job)) };
         registry.latch.reset(workers);
-        registry.stealing.reset_round();
+        registry.active.store(active, Ordering::Relaxed);
+        registry.stealing.reset_round(active, expect_nested);
         registry.signal.advance();
 
         let own = {
             let _nested = NestedGuard::enter(registry);
+            registry.stats.of(0).round();
             let own = panic::catch_unwind(AssertUnwindSafe(|| job(0)));
-            registry.stealing.finish_and_help(0, registry.spin);
+            registry
+                .stealing
+                .finish_and_help(0, registry.spin, &registry.stats);
             own
         };
 

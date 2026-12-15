@@ -5,6 +5,7 @@
 
 mod builder;
 mod context;
+pub use context::with_max_threads;
 pub(crate) mod global;
 mod job;
 mod registry;
@@ -49,12 +50,13 @@ impl ThreadPool {
     }
 
     /// Number of participants a call made right now would use: 1 when
-    /// called from inside a parallel closure, `num_threads()` otherwise.
+    /// called from inside a parallel closure, otherwise `num_threads()`
+    /// capped by the thread budget set with [`with_max_threads`](crate::with_max_threads).
     pub(crate) fn parallelism(&self) -> usize {
         if context::is_nested() {
             1
         } else {
-            self.num_threads()
+            context::max_threads().map_or(self.num_threads(), |max| max.min(self.num_threads()))
         }
     }
 
@@ -85,7 +87,8 @@ impl ThreadPool {
         if len == 0 {
             return;
         }
-        if len == 1 || self.parallelism() == 1 {
+        let active = self.parallelism();
+        if len == 1 || active == 1 {
             finish(fold(init(), range));
             return;
         }
@@ -94,9 +97,12 @@ impl ThreadPool {
         let mut base = range.start;
         while base < range.end {
             let round = (range.end - base).min(sched::MAX_ROUND);
-            let slots = session.slots();
+            let slots = session.slots(active);
             let grain = sched::partition(slots, round);
-            session.run(&|me| finish(sched::fold(slots, me, base, grain, init(), fold)));
+            session.run(active, false, &|me| {
+                let counters = self.registry.stats().of(me);
+                finish(sched::fold(slots, me, base, grain, counters, init(), fold));
+            });
             base += round;
         }
     }
@@ -118,5 +124,28 @@ impl fmt::Debug for ThreadPool {
         f.debug_struct("ThreadPool")
             .field("num_threads", &self.num_threads())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "stats")]
+impl ThreadPool {
+    /// Counters of participant `index` (0 is whichever thread submits
+    /// calls), or `None` if `index >= num_threads()`.
+    ///
+    /// Requires the `stats` feature. Reading is cheap and allocation-free.
+    #[must_use]
+    pub fn worker_stats(&self, index: usize) -> Option<crate::WorkerStats> {
+        self.registry.stats().snapshot(index)
+    }
+
+    /// Counters summed over all participants. Requires the `stats` feature.
+    #[must_use]
+    pub fn total_stats(&self) -> crate::WorkerStats {
+        self.registry.stats().total()
+    }
+
+    /// Resets every counter to zero. Requires the `stats` feature.
+    pub fn reset_stats(&self) {
+        self.registry.stats().reset();
     }
 }

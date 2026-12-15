@@ -80,6 +80,16 @@ fn main() {
         ));
         black_box(pool.join(|| 1, || 2));
         black_box(fib(&pool, 12));
+        black_box(pool.map_reduce_deterministic(
+            0..50_000,
+            1024,
+            || 0u64,
+            |i| i as u64,
+            |a, b| a + b,
+        ));
+        black_box(spindle::with_max_threads(2, || {
+            pool.map_reduce(0..10_000, || 0u64, |i| i as u64, |a, b| a + b)
+        }));
         pool.run_all(&mut tasks);
         pool.broadcast(|ctx| {
             black_box(ctx.index());
@@ -98,5 +108,7 @@ fn main() {
         allocations, 0,
         "parallel calls allocated {allocations} times"
     );
-    println!("zero_alloc: ok (0 allocations across 1600 parallel calls, including nested joins)");
+    println!(
+        "zero_alloc: ok (0 allocations across 2000 parallel calls, including nested joins, deterministic reductions and thread budgets)"
+    );
 }

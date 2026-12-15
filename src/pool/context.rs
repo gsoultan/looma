@@ -9,6 +9,7 @@
 
 use core::ptr::NonNull;
 use std::cell::Cell;
+use std::num::NonZeroUsize;
 
 use super::registry::Registry;
 
@@ -28,9 +29,44 @@ impl Participant {
 }
 
 thread_local! {
-    // `const` initialization and a `Copy` payload: no lazy init, no
+    // `const` initialization and `Copy` payloads: no lazy init, no
     // destructor registration, no allocation.
     static CURRENT: Cell<Option<Participant>> = const { Cell::new(None) };
+    static MAX_THREADS: Cell<Option<NonZeroUsize>> = const { Cell::new(None) };
+}
+
+/// The thread budget set by [`with_max_threads`] on this thread, if any.
+#[inline]
+pub(crate) fn max_threads() -> Option<usize> {
+    MAX_THREADS.get().map(NonZeroUsize::get)
+}
+
+/// Runs `f` with every spindle call it makes on this thread limited to at
+/// most `max_threads` threads (including the calling thread).
+///
+/// This caps how many cores a call may occupy without building a separate
+/// pool, for example to leave room for other work. `0` is treated as `1`.
+/// Budgets nest: the innermost one applies. Nested `join` calls inherit the
+/// budget of the call that started the parallel work.
+///
+/// ```
+/// let pool = spindle::ThreadPool::builder().num_threads(4).build()?;
+/// let sum = spindle::with_max_threads(2, || {
+///     pool.map_reduce(0..1000, || 0u64, |i| i as u64, |a, b| a + b)
+/// });
+/// assert_eq!(sum, 499_500);
+/// # Ok::<(), spindle::BuildError>(())
+/// ```
+pub fn with_max_threads<R>(max_threads: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<NonZeroUsize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MAX_THREADS.set(self.0);
+        }
+    }
+    let budget = NonZeroUsize::new(max_threads).unwrap_or(NonZeroUsize::MIN);
+    let _restore = Restore(MAX_THREADS.replace(Some(budget)));
+    f()
 }
 
 /// The participant the current thread is acting as, if any.
