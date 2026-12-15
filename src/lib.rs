@@ -1,0 +1,73 @@
+// Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
+// SPDX-License-Identifier: MIT
+
+//! # spindle
+//!
+//! A data-parallel runtime built for throughput on flat loops: no heap
+//! allocation per call, no work-stealing deques, and idle threads that go
+//! to sleep instead of burning CPU.
+//!
+//! ```
+//! let data: Vec<u64> = (0..1_000_000).collect();
+//! let sum = spindle::fold_reduce(
+//!     0..data.len(),
+//!     || 0u64,
+//!     |acc, piece| acc + data[piece].iter().sum::<u64>(),
+//!     |a, b| a + b,
+//! );
+//! assert_eq!(sum, 499_999_500_000);
+//! ```
+//!
+//! ## How it works
+//!
+//! * **Stack jobs.** A parallel call publishes a pointer to its closure,
+//!   which stays on the caller's stack, and the caller takes part in the work.
+//!   Nothing is boxed or reference-counted per call.
+//! * **Static chunks, then range stealing.** Each thread starts with one
+//!   contiguous block of the range and claims small pieces from its front
+//!   with an uncontended CAS. A thread that runs dry steals the back half of
+//!   another thread's remaining block. All of this state is one padded
+//!   `AtomicU64` per thread.
+//! * **Spin, then park.** Idle workers spin briefly, then sleep on a futex.
+//!   Waking them is one atomic increment, plus one `futex_wake` only if any
+//!   worker actually fell asleep.
+//! * **Monomorphized APIs.** Every entry point is generic over the closure,
+//!   so the inner loop is inlined and can be vectorized.
+//!
+//! ## Nested parallelism
+//!
+//! A parallel call made from inside a parallel closure runs sequentially on
+//! the current thread. The outer call already occupies every thread, so this
+//! costs little for data-parallel code and keeps the runtime simple and
+//! deadlock-free. Deeply recursive divide-and-conquer with [`join`] is
+//! therefore only parallel at the top level; use a work-stealing runtime
+//! such as `rayon` for that style.
+//!
+//! ## Panics
+//!
+//! If a closure panics on any thread, the call waits for every thread to
+//! finish its share and then resumes the first panic on the calling thread.
+//!
+//! ## Crate layout
+//!
+//! * `api`: the public parallel operations (re-exported at the crate root).
+//! * `pool`: thread pool, worker loop, builder and global pool.
+//! * `sched`: static partitioning and range stealing.
+//! * `sync`: cache padding, epoch signal and latch built on futexes.
+
+mod api;
+mod pool;
+mod sched;
+mod sync;
+
+pub use api::{
+    BroadcastContext, broadcast, fold_reduce, for_each, for_each_index, for_each_mut,
+    for_each_range, for_each_subslice_mut, join, map_reduce, run_all,
+};
+pub use pool::{BuildError, ThreadPool, ThreadPoolBuilder};
+
+/// Number of threads in the global pool, creating it if necessary.
+#[must_use]
+pub fn current_num_threads() -> usize {
+    pool::global::get().num_threads()
+}
