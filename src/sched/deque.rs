@@ -183,11 +183,11 @@ mod tests {
                 if deque.push(p(next)) {
                     next += 1;
                 }
-                if next % 3 == 0 {
-                    if let Some(job) = deque.pop() {
-                        total.fetch_add(job as usize, Ordering::Relaxed);
-                        taken.fetch_add(1, Ordering::Relaxed);
-                    }
+                if next % 3 == 0
+                    && let Some(job) = deque.pop()
+                {
+                    total.fetch_add(job as usize, Ordering::Relaxed);
+                    taken.fetch_add(1, Ordering::Relaxed);
                 }
             }
             while let Some(job) = deque.pop() {

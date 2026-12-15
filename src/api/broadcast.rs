@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-use crate::pool::{ThreadPool, global};
+use crate::pool::{self, ThreadPool};
 
 /// Identifies the participant running a [`broadcast`](ThreadPool::broadcast)
 /// closure.
@@ -44,7 +44,7 @@ impl ThreadPool {
             });
             return;
         }
-        self.registry().begin().run(num_participants, &|index| {
+        self.registry().begin(self).run(num_participants, &|index| {
             f(BroadcastContext {
                 index,
                 num_participants,
@@ -53,12 +53,12 @@ impl ThreadPool {
     }
 }
 
-/// Runs `f` once on every thread of the global pool.
+/// Runs `f` once on every thread of the current pool.
 ///
 /// See [`ThreadPool::broadcast`].
 pub fn broadcast<F>(f: F)
 where
     F: Fn(BroadcastContext) + Sync,
 {
-    global::get().broadcast(f);
+    pool::with_current(|pool| pool.broadcast(f));
 }

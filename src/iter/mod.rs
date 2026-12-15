@@ -1,0 +1,618 @@
+// Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
+// SPDX-License-Identifier: MIT
+
+//! Parallel iterators in the style of rayon's `par_iter()`.
+//!
+//! Bring the traits into scope with `use looma::prelude::*;`, then turn a
+//! slice, `Vec` or integer range into a parallel iterator, chain adapters,
+//! and finish with a consumer:
+//!
+//! ```
+//! use looma::prelude::*;
+//!
+//! let values: Vec<u64> = (0..10_000).collect();
+//! let sum_of_even_squares: u64 = values
+//!     .par_iter()
+//!     .filter(|&&x| x % 2 == 0)
+//!     .map(|&x| x * x)
+//!     .sum();
+//! assert_eq!(sum_of_even_squares, (0..10_000u64).filter(|x| x % 2 == 0).map(|x| x * x).sum());
+//! ```
+//!
+//! ## How it differs from rayon
+//!
+//! A looma parallel iterator is a *source* with a known number of base
+//! items (a slice, a `Vec`, a range, or chunks of a slice) plus a chain of
+//! adapters. Consumers hand contiguous pieces of the source to the pool's
+//! loop scheduler, and each piece runs as an ordinary sequential
+//! [`Iterator`], fully inlined. There are no boxed jobs and no recursive
+//! splitting, so every consumer except the collecting ones is
+//! allocation-free.
+//!
+//! Supported adapters: [`map`](ParallelIterator::map),
+//! [`filter`](ParallelIterator::filter),
+//! [`filter_map`](ParallelIterator::filter_map),
+//! [`copied`](ParallelIterator::copied), [`cloned`](ParallelIterator::cloned),
+//! [`with_cancel`](ParallelIterator::with_cancel),
+//! [`enumerate`](IndexedParallelIterator::enumerate) and
+//! [`zip`](IndexedParallelIterator::zip). See `MIGRATION.md` in the
+//! repository for what is not supported and how to rewrite it.
+//!
+//! ## Which pool runs it
+//!
+//! The pool of the enclosing parallel closure or
+//! [`ThreadPool::install`](crate::ThreadPool::install) call if there is
+//! one, otherwise the global pool.
+
+mod adapters;
+mod collect;
+mod sources;
+
+use core::iter::{Product, Sum};
+use core::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub use adapters::{Cloned, Copied, Enumerate, Filter, FilterMap, Map, WithCancel, Zip};
+pub use collect::FromParallelIterator;
+pub use sources::{
+    Chunks, ChunksMut, IntoIter, IntoParallelRefIterator, IntoParallelRefMutIterator, Iter,
+    IterMut, ParallelSlice, ParallelSliceMut, RangeIter,
+};
+
+use crate::CancelToken;
+use crate::pool;
+
+/// Base items searched between two checks of the shared "found" flag by
+/// the early-exit consumers. Small enough to stop quickly, large enough
+/// that the check does not show up in the inner loop.
+const SEARCH_BLOCK: usize = 64;
+
+/// Conversion into a [`ParallelIterator`].
+///
+/// Implemented for `Vec<T>`, `&[T]`, `&mut [T]`, `&Vec<T>`, `&mut Vec<T>`,
+/// ranges of integers, and every parallel iterator itself.
+pub trait IntoParallelIterator {
+    /// The parallel iterator produced.
+    type Iter: ParallelIterator<Item = Self::Item>;
+    /// The type of item the iterator yields.
+    type Item;
+
+    /// Converts `self` into a parallel iterator.
+    fn into_par_iter(self) -> Self::Iter;
+}
+
+impl<I: ParallelIterator> IntoParallelIterator for I {
+    type Iter = I;
+    type Item = I::Item;
+
+    fn into_par_iter(self) -> I {
+        self
+    }
+}
+
+/// An iterator whose items are processed in parallel.
+///
+/// See the [module docs](self) for an overview. The two hidden required
+/// methods describe the source; everything else is provided.
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub trait ParallelIterator: Sized + Sync {
+    /// The type of item this iterator yields.
+    type Item;
+
+    /// Whether the iterator yields exactly one item per base index, in
+    /// index order. Lets `collect` write straight into its destination.
+    #[doc(hidden)]
+    const EXACT: bool = false;
+
+    /// Number of base indices of the source.
+    #[doc(hidden)]
+    fn base_len(&self) -> usize;
+
+    /// A sequential iterator over the items that come from the base
+    /// indices in `range`.
+    ///
+    /// # Safety
+    ///
+    /// `range` must lie within `0..self.base_len()`, and over the whole
+    /// life of `self` no base index may be requested more than once.
+    /// Sources that hand out `&mut` or owned items rely on this.
+    #[doc(hidden)]
+    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = Self::Item>;
+
+    /// Calls `f` on every item.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut values = vec![1, 2, 3, 4];
+    /// values.par_iter_mut().for_each(|v| *v *= 10);
+    /// assert_eq!(values, [10, 20, 30, 40]);
+    /// ```
+    fn for_each<F>(self, f: F)
+    where
+        F: Fn(Self::Item) + Sync,
+    {
+        pool::with_current(|pool| {
+            pool.for_each_range(0..self.base_len(), |range| {
+                // SAFETY: the pool passes every index exactly once.
+                unsafe { self.piece(range) }.for_each(&f);
+            });
+        });
+    }
+
+    /// Transforms every item with `f`.
+    fn map<F, R>(self, f: F) -> Map<Self, F>
+    where
+        F: Fn(Self::Item) -> R + Sync,
+    {
+        Map::new(self, f)
+    }
+
+    /// Keeps the items for which `predicate` returns `true`.
+    fn filter<P>(self, predicate: P) -> Filter<Self, P>
+    where
+        P: Fn(&Self::Item) -> bool + Sync,
+    {
+        Filter::new(self, predicate)
+    }
+
+    /// Transforms every item with `f` and keeps the `Some` results.
+    fn filter_map<F, R>(self, f: F) -> FilterMap<Self, F>
+    where
+        F: Fn(Self::Item) -> Option<R> + Sync,
+    {
+        FilterMap::new(self, f)
+    }
+
+    /// Copies the items of an iterator over references.
+    fn copied<'a, T>(self) -> Copied<Self>
+    where
+        Self: ParallelIterator<Item = &'a T>,
+        T: Copy + 'a,
+    {
+        Copied::new(self)
+    }
+
+    /// Clones the items of an iterator over references.
+    fn cloned<'a, T>(self) -> Cloned<Self>
+    where
+        Self: ParallelIterator<Item = &'a T>,
+        T: Clone + 'a,
+    {
+        Cloned::new(self)
+    }
+
+    /// Stops yielding items soon after `token` is cancelled.
+    ///
+    /// The token is checked every few dozen items on each thread, so some
+    /// items may still be processed after the call to
+    /// [`CancelToken::cancel`]. Items that are skipped are dropped.
+    ///
+    /// ```
+    /// use looma::CancelToken;
+    /// use looma::prelude::*;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    ///
+    /// let token = CancelToken::new();
+    /// let seen = AtomicUsize::new(0);
+    /// (0..1_000_000usize).into_par_iter().with_cancel(&token).for_each(|i| {
+    ///     seen.fetch_add(1, Ordering::Relaxed);
+    ///     if i == 10 {
+    ///         token.cancel();
+    ///     }
+    /// });
+    /// assert!(token.is_cancelled());
+    /// assert!(seen.into_inner() < 1_000_000);
+    /// ```
+    fn with_cancel(self, token: &CancelToken) -> WithCancel<'_, Self> {
+        WithCancel::new(self, token)
+    }
+
+    /// Combines all items with `op`, starting each thread from `identity()`.
+    ///
+    /// `op` must be associative and commutative, and `identity()` must be
+    /// its identity element. Returns `identity()` for an empty iterator.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let longest = ["a", "bbb", "cc"].par_iter().map(|s| s.len()).reduce(|| 0, usize::max);
+    /// assert_eq!(longest, 3);
+    /// ```
+    fn reduce<Id, Op>(self, identity: Id, op: Op) -> Self::Item
+    where
+        Self::Item: Send,
+        Id: Fn() -> Self::Item + Sync,
+        Op: Fn(Self::Item, Self::Item) -> Self::Item + Sync,
+    {
+        fold_reduce(
+            &self,
+            &identity,
+            // SAFETY: see `fold_reduce`.
+            &|acc, range| unsafe { self.piece(range) }.fold(acc, &op),
+            &op,
+        )
+    }
+
+    /// Sums the items.
+    ///
+    /// Floating-point sums depend on how the work was split; use
+    /// [`fold_reduce_deterministic`](crate::fold_reduce_deterministic) when
+    /// the result must be reproducible.
+    fn sum<S>(self) -> S
+    where
+        S: Send + Sum<Self::Item> + Sum<S>,
+    {
+        fold_reduce(
+            &self,
+            &|| core::iter::empty::<Self::Item>().sum::<S>(),
+            &|acc, range| {
+                // SAFETY: see `fold_reduce`.
+                let piece = unsafe { self.piece(range) };
+                [acc, piece.sum::<S>()].into_iter().sum()
+            },
+            &|a, b| [a, b].into_iter().sum(),
+        )
+    }
+
+    /// Multiplies the items.
+    fn product<P>(self) -> P
+    where
+        P: Send + Product<Self::Item> + Product<P>,
+    {
+        fold_reduce(
+            &self,
+            &|| core::iter::empty::<Self::Item>().product::<P>(),
+            &|acc, range| {
+                // SAFETY: see `fold_reduce`.
+                let piece = unsafe { self.piece(range) };
+                [acc, piece.product::<P>()].into_iter().product()
+            },
+            &|a, b| [a, b].into_iter().product(),
+        )
+    }
+
+    /// Counts the items.
+    fn count(self) -> usize {
+        fold_reduce(
+            &self,
+            &|| 0,
+            // SAFETY: see `fold_reduce`.
+            &|acc, range| acc + unsafe { self.piece(range) }.count(),
+            &|a, b| a + b,
+        )
+    }
+
+    /// Returns the smallest item, or `None` if the iterator is empty.
+    /// Among equal minima, which one is returned is unspecified.
+    fn min(self) -> Option<Self::Item>
+    where
+        Self::Item: Ord + Send,
+    {
+        self.select(|candidate, best| candidate < best)
+    }
+
+    /// Returns the largest item, or `None` if the iterator is empty.
+    /// Among equal maxima, which one is returned is unspecified.
+    fn max(self) -> Option<Self::Item>
+    where
+        Self::Item: Ord + Send,
+    {
+        self.select(|candidate, best| candidate > best)
+    }
+
+    /// Returns the item with the smallest key, or `None` if the iterator
+    /// is empty. Among equal minima, which one is returned is unspecified.
+    fn min_by_key<K, F>(self, key: F) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        K: Ord,
+        F: Fn(&Self::Item) -> K + Sync,
+    {
+        self.select(|candidate, best| key(candidate) < key(best))
+    }
+
+    /// Returns the item with the largest key, or `None` if the iterator
+    /// is empty. Among equal maxima, which one is returned is unspecified.
+    fn max_by_key<K, F>(self, key: F) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        K: Ord,
+        F: Fn(&Self::Item) -> K + Sync,
+    {
+        self.select(|candidate, best| key(candidate) > key(best))
+    }
+
+    /// Keeps the item that `better(candidate, best)` prefers.
+    #[doc(hidden)]
+    fn select<B>(self, better: B) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        B: Fn(&Self::Item, &Self::Item) -> bool + Sync,
+    {
+        let pick = |best: Option<Self::Item>, candidate: Self::Item| match best {
+            Some(best) if !better(&candidate, &best) => Some(best),
+            _ => Some(candidate),
+        };
+        fold_reduce(
+            &self,
+            &|| None,
+            // SAFETY: see `fold_reduce`.
+            &|acc, range| unsafe { self.piece(range) }.fold(acc, pick),
+            &|a, b| match b {
+                Some(b) => pick(a, b),
+                None => a,
+            },
+        )
+    }
+
+    /// Collects the items into a collection, in order.
+    ///
+    /// This is the one family of consumers that allocates: the destination
+    /// has to live on the heap. Collecting an iterator without `filter`,
+    /// `filter_map` or `with_cancel` into a `Vec` makes exactly one
+    /// allocation; with them, each thread also buffers the items it keeps.
+    /// To reuse a buffer, see
+    /// [`collect_into_vec`](IndexedParallelIterator::collect_into_vec).
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let squares: Vec<u32> = (0..5u32).into_par_iter().map(|x| x * x).collect();
+    /// assert_eq!(squares, [0, 1, 4, 9, 16]);
+    /// ```
+    fn collect<C>(self) -> C
+    where
+        C: FromParallelIterator<Self::Item>,
+    {
+        C::from_par_iter(self)
+    }
+
+    /// Returns some item for which `predicate` returns `true`, stopping
+    /// all threads soon after one is found. Not necessarily the first.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let found = (0..1_000_000u32).into_par_iter().find_any(|&x| x % 1000 == 999);
+    /// assert!(found.is_some_and(|x| x % 1000 == 999));
+    /// ```
+    fn find_any<P>(self, predicate: P) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        P: Fn(&Self::Item) -> bool + Sync,
+    {
+        search(&self, false, &|block| {
+            // SAFETY: see `search`.
+            let item = unsafe { self.piece(block.clone()) }.find(&predicate)?;
+            Some((block.start, item))
+        })
+        .map(|(_, item)| item)
+    }
+
+    /// Returns the first item, in iteration order, for which `predicate`
+    /// returns `true`. Threads stop searching positions after the best
+    /// match found so far.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let first = (0..1_000_000u32).into_par_iter().find_first(|&x| x > 0 && x % 1000 == 0);
+    /// assert_eq!(first, Some(1000));
+    /// ```
+    fn find_first<P>(self, predicate: P) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        P: Fn(&Self::Item) -> bool + Sync,
+    {
+        search(&self, true, &|block| {
+            // SAFETY: see `search`.
+            let item = unsafe { self.piece(block.clone()) }.find(&predicate)?;
+            Some((block.start, item))
+        })
+        .map(|(_, item)| item)
+    }
+
+    /// Returns `true` if `predicate` holds for any item, stopping all
+    /// threads soon after one is found.
+    fn any<P>(self, predicate: P) -> bool
+    where
+        P: Fn(Self::Item) -> bool + Sync,
+    {
+        search(&self, false, &|block| {
+            // SAFETY: see `search`.
+            let found = unsafe { self.piece(block.clone()) }.any(&predicate);
+            found.then_some((block.start, ()))
+        })
+        .is_some()
+    }
+
+    /// Returns `true` if `predicate` holds for every item, stopping all
+    /// threads soon after a counterexample is found.
+    fn all<P>(self, predicate: P) -> bool
+    where
+        P: Fn(Self::Item) -> bool + Sync,
+    {
+        !self.any(|item| !predicate(item))
+    }
+}
+
+/// A [`ParallelIterator`] that yields exactly one item per position, so
+/// items have indices and two iterators can be walked in lockstep.
+///
+/// Sources and the adapters `map`, `copied`, `cloned`, `enumerate` and
+/// `zip` are indexed; `filter`, `filter_map` and `with_cancel` are not.
+pub trait IndexedParallelIterator: ParallelIterator {
+    /// Shortens the iterator to its first `len` items, dropping the rest.
+    #[doc(hidden)]
+    fn truncate(&mut self, len: usize);
+
+    /// Number of items.
+    #[must_use]
+    fn len(&self) -> usize {
+        self.base_len()
+    }
+
+    /// Whether the iterator has no items.
+    #[must_use]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Pairs every item with its index.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut values = vec![0usize; 100];
+    /// values.par_iter_mut().enumerate().for_each(|(i, v)| *v = i * 2);
+    /// assert_eq!(values[7], 14);
+    /// ```
+    fn enumerate(self) -> Enumerate<Self> {
+        Enumerate::new(self)
+    }
+
+    /// Walks two indexed iterators in lockstep, stopping at the shorter.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let (a, b) = (vec![1, 2, 3], vec![10, 20, 30]);
+    /// let dot: i32 = a.par_iter().zip(b.par_iter()).map(|(x, y)| x * y).sum();
+    /// assert_eq!(dot, 140);
+    /// ```
+    fn zip<Z>(self, other: Z) -> Zip<Self, Z::Iter>
+    where
+        Z: IntoParallelIterator,
+        Z::Iter: IndexedParallelIterator,
+    {
+        Zip::new(self, other.into_par_iter())
+    }
+
+    /// Collects the items into `target`, in order, replacing its contents.
+    ///
+    /// Reuses `target`'s buffer: if its capacity is at least
+    /// [`len`](Self::len), this does not allocate.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut doubled = Vec::with_capacity(4);
+    /// [1, 2, 3, 4].par_iter().map(|x| x * 2).collect_into_vec(&mut doubled);
+    /// assert_eq!(doubled, [2, 4, 6, 8]);
+    /// ```
+    fn collect_into_vec(self, target: &mut Vec<Self::Item>)
+    where
+        Self::Item: Send,
+    {
+        collect::exact_into(&self, target);
+    }
+
+    /// Returns the index of some item for which `predicate` returns
+    /// `true`, stopping all threads soon after one is found.
+    fn position_any<P>(self, predicate: P) -> Option<usize>
+    where
+        P: Fn(Self::Item) -> bool + Sync,
+    {
+        search(&self, false, &|block| {
+            // SAFETY: see `search`.
+            let offset = unsafe { self.piece(block.clone()) }.position(&predicate)?;
+            Some((block.start + offset, block.start + offset))
+        })
+        .map(|(_, index)| index)
+    }
+
+    /// Returns the index of the first item for which `predicate` returns
+    /// `true`.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let values = [3, 8, 1, 8, 5];
+    /// assert_eq!(values.par_iter().position_first(|&x| x == 8), Some(1));
+    /// ```
+    fn position_first<P>(self, predicate: P) -> Option<usize>
+    where
+        P: Fn(Self::Item) -> bool + Sync,
+    {
+        search(&self, true, &|block| {
+            // SAFETY: see `search`.
+            let offset = unsafe { self.piece(block.clone()) }.position(&predicate)?;
+            Some((block.start + offset, block.start + offset))
+        })
+        .map(|(_, index)| index)
+    }
+}
+
+/// Folds base ranges into a per-thread accumulator and reduces those.
+///
+/// Every base index of `iter` is covered by exactly one range passed to
+/// `fold`, and `iter` is borrowed from a consumer that owns it, so `fold`
+/// may call [`ParallelIterator::piece`] on the ranges it receives.
+fn fold_reduce<I, T>(
+    iter: &I,
+    identity: &(impl Fn() -> T + Sync),
+    fold: &(impl Fn(T, Range<usize>) -> T + Sync),
+    reduce: &(impl Fn(T, T) -> T + Sync),
+) -> T
+where
+    I: ParallelIterator,
+    T: Send,
+{
+    pool::with_current(|pool| pool.fold_reduce(0..iter.base_len(), identity, fold, reduce))
+}
+
+/// Shared engine of the early-exit consumers.
+///
+/// Calls `look` on blocks of at most [`SEARCH_BLOCK`] base items until one
+/// returns a match, tagged with a position used to order matches. Every
+/// base index is covered by at most one block, and `iter` is borrowed from
+/// a consumer that owns it, so `look` may call
+/// [`ParallelIterator::piece`] on the block it receives. With
+/// `first`, the match in the lowest block wins and only blocks after the
+/// best match so far are skipped; otherwise the first match found stops
+/// every thread. Skipped items are dropped.
+fn search<I, T>(
+    iter: &I,
+    first: bool,
+    look: &(impl Fn(Range<usize>) -> Option<(usize, T)> + Sync),
+) -> Option<(usize, T)>
+where
+    I: ParallelIterator,
+    T: Send,
+{
+    // Blocks starting at or after this index cannot improve the result.
+    let limit = AtomicUsize::new(usize::MAX);
+    let lower = |a: Option<(usize, T)>, b: Option<(usize, T)>| match (a, b) {
+        (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+        (a, b) => a.or(b),
+    };
+    pool::with_current(|pool| {
+        pool.fold_reduce(
+            0..iter.base_len(),
+            || None,
+            |mut best, range| {
+                let mut start = range.start;
+                while start < range.end {
+                    // Relaxed: the flag is only a hint to stop early. The
+                    // result itself travels through `fold_reduce`.
+                    if start >= limit.load(Ordering::Relaxed) {
+                        // SAFETY: these indices were not requested yet, and
+                        // will not be: the loop ends here.
+                        drop(unsafe { iter.piece(start..range.end) });
+                        break;
+                    }
+                    let block = start..range.end.min(start + SEARCH_BLOCK);
+                    start = block.end;
+                    let found = look(block.clone());
+                    if found.is_some() {
+                        limit.fetch_min(if first { block.start } else { 0 }, Ordering::Relaxed);
+                        best = lower(best, found);
+                    }
+                }
+                best
+            },
+            lower,
+        )
+    })
+}

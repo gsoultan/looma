@@ -8,8 +8,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 No dependencies: looma now builds from the standard library alone.
 
+### Added
+
+- Parallel iterators under the names rayon uses, through
+  `looma::prelude`: `par_iter`, `par_iter_mut` and `into_par_iter` on
+  slices, `Vec`, arrays and integer ranges, plus `par_chunks` and
+  `par_chunks_mut`. Adapters: `map`, `filter`, `filter_map`, `copied`,
+  `cloned`, `enumerate`, `zip`. Consumers: `for_each`, `reduce`, `sum`,
+  `product`, `count`, `min`, `max`, `min_by_key`, `max_by_key`, `collect`
+  and `collect_into_vec`. No consumer allocates except `collect`.
+- Early exit: `find_any`, `find_first`, `any`, `all`, `position_any` and
+  `position_first` stop every thread once the answer is known.
+- Cooperative cancellation: `CancelToken`, the `with_cancel` iterator
+  adapter and `for_each_range_cancellable`.
+- `ThreadPool::install` makes a pool the current one for free functions
+  and iterators called inside it. Calls made inside a parallel closure
+  now use the pool that is running them instead of the global pool.
+- `ThreadPoolBuilder::pin_to_cores` (`affinity` feature) confines a pool
+  to chosen cores.
+- `MIGRATION.md`, a guide for moving from rayon.
+- CI fails if a dependency is added, checks that the crate builds for
+  FreeBSD, Android, iOS, 32-bit Linux and ARM Linux, and runs Miri on
+  Windows as well as Linux.
+
 ### Changed
 
+- The minimum supported Rust version is now 1.100 (was 1.85).
 - The sleep and wake-up calls are declared in the crate itself instead of
   coming from `atomic-wait`: the `futex` system call on Linux and Android,
   `WaitOnAddress` / `WakeByAddress*` on Windows, and `__ulock_wait` /
@@ -22,11 +46,10 @@ No dependencies: looma now builds from the standard library alone.
 - `loom` is a development dependency only, so it no longer appears in the
   crate's dependency list.
 
-### Added
+### Notes
 
-- CI fails if a dependency is added, checks that the crate builds for
-  FreeBSD, Android, iOS, 32-bit Linux and ARM Linux, and runs Miri on
-  Windows as well as Linux.
+- Cache-sized chunking for large memory-bound loops was measured and not
+  adopted: no chunk size gave a consistent gain over the existing one.
 
 ## [0.1.0] - 2026-12-15
 
