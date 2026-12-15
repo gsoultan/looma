@@ -1,0 +1,61 @@
+use crate::pool::{ThreadPool, global};
+
+/// Identifies the participant running a [`broadcast`](ThreadPool::broadcast)
+/// closure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BroadcastContext {
+    index: usize,
+    num_participants: usize,
+}
+
+impl BroadcastContext {
+    /// Index of this participant, in `0..num_participants()`. The calling
+    /// thread is always index 0.
+    #[must_use]
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Number of participants running the closure.
+    #[must_use]
+    pub fn num_participants(&self) -> usize {
+        self.num_participants
+    }
+}
+
+impl ThreadPool {
+    /// Runs `f` once on every participating thread and waits for all of them.
+    ///
+    /// Useful for per-thread setup or for hand-rolled SPMD kernels. Called
+    /// from inside a parallel closure, `f` runs once, on the current thread,
+    /// with `num_participants() == 1`.
+    pub fn broadcast<F>(&self, f: F)
+    where
+        F: Fn(BroadcastContext) + Sync,
+    {
+        let num_participants = self.parallelism();
+        if num_participants == 1 {
+            f(BroadcastContext {
+                index: 0,
+                num_participants,
+            });
+            return;
+        }
+        self.registry().begin().run(&|index| {
+            f(BroadcastContext {
+                index,
+                num_participants,
+            });
+        });
+    }
+}
+
+/// Runs `f` once on every thread of the global pool.
+///
+/// See [`ThreadPool::broadcast`].
+pub fn broadcast<F>(f: F)
+where
+    F: Fn(BroadcastContext) + Sync,
+{
+    global::get().broadcast(f);
+}
