@@ -11,12 +11,17 @@
 //! half of the first non-empty block it finds and keeps going. There are no
 //! deques and no per-task allocations: the only shared state is one packed
 //! `AtomicU64` per participant.
+//!
+//! Nested `join` calls use a second mechanism, [`JobDeque`]: a bounded
+//! Chase-Lev deque per participant holding pointers to stack-allocated jobs.
 
+mod deque;
 mod steal_range;
 
 use core::ops::Range;
 
 use crate::sync::CachePadded;
+pub(crate) use deque::{JobDeque, Steal};
 pub(crate) use steal_range::StealRange;
 
 /// The largest number of items one round can schedule.

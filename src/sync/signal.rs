@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use super::{CachePadded, SpinPolicy, futex};
 
@@ -31,6 +31,32 @@ impl EpochSignal {
         if self.sleepers.load(Ordering::SeqCst) != 0 {
             futex::wake_all(&self.epoch);
         }
+    }
+
+    /// Wakes sleepers registered through [`wait_unless`](Self::wait_unless),
+    /// if there are any. Costs one fence and one load when nobody sleeps.
+    ///
+    /// Call it after making the state that `wait_unless` checks visible.
+    pub(crate) fn notify_sleepers(&self) {
+        // Pairs with the fence in `wait_unless`: either the sleeper sees our
+        // state change, or we see its registration and bump the epoch.
+        fence(Ordering::SeqCst);
+        if self.sleepers.load(Ordering::SeqCst) != 0 {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            futex::wake_all(&self.epoch);
+        }
+    }
+
+    /// Sleeps until [`notify_sleepers`](Self::notify_sleepers) is called,
+    /// unless `ready()` already holds. May return spuriously.
+    pub(crate) fn wait_unless(&self, ready: impl FnOnce() -> bool) {
+        self.sleepers.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let seen = self.epoch.load(Ordering::SeqCst);
+        if !ready() {
+            futex::wait(&self.epoch, seen);
+        }
+        self.sleepers.fetch_sub(1, Ordering::Release);
     }
 
     /// Blocks until the epoch differs from `seen`, and returns the new epoch.

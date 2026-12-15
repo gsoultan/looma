@@ -28,19 +28,22 @@ fn fib(n: u32) -> u64 {
     }
 }
 
-fn fib_spindle(n: u32) -> u64 {
-    if n < 20 {
+/// Sequential cutoff for the recursive benchmarks: below it, no `join`.
+/// 20 gives coarse tasks (about 180 joins for fib(30)); 10 gives fine ones
+/// (about 17,000 joins), which stresses per-join overhead.
+fn fib_spindle(n: u32, cutoff: u32) -> u64 {
+    if n < cutoff {
         return fib(n);
     }
-    let (a, b) = spindle::join(|| fib_spindle(n - 1), || fib_spindle(n - 2));
+    let (a, b) = spindle::join(|| fib_spindle(n - 1, cutoff), || fib_spindle(n - 2, cutoff));
     a + b
 }
 
-fn fib_rayon(n: u32) -> u64 {
-    if n < 20 {
+fn fib_rayon(n: u32, cutoff: u32) -> u64 {
+    if n < cutoff {
         return fib(n);
     }
-    let (a, b) = rayon::join(|| fib_rayon(n - 1), || fib_rayon(n - 2));
+    let (a, b) = rayon::join(|| fib_rayon(n - 1, cutoff), || fib_rayon(n - 2, cutoff));
     a + b
 }
 
@@ -161,12 +164,14 @@ fn join(c: &mut Criterion) {
             ))
         });
     });
-    group.bench_function("recursive_fib30/rayon", |b| {
-        b.iter(|| black_box(fib_rayon(30)));
-    });
-    group.bench_function("recursive_fib30/spindle", |b| {
-        b.iter(|| black_box(fib_spindle(30)));
-    });
+    for cutoff in [20, 10] {
+        group.bench_function(format!("recursive_fib30_cutoff{cutoff}/rayon"), |b| {
+            b.iter(|| black_box(fib_rayon(30, cutoff)));
+        });
+        group.bench_function(format!("recursive_fib30_cutoff{cutoff}/spindle"), |b| {
+            b.iter(|| black_box(fib_spindle(30, cutoff)));
+        });
+    }
     group.finish();
 }
 

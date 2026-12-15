@@ -9,9 +9,12 @@ use crate::pool::{ThreadPool, global};
 impl ThreadPool {
     /// Runs `a` and `b` in parallel and returns both results.
     ///
-    /// The calling thread usually runs `a` while a worker runs `b`. Called
-    /// from inside a parallel closure, both run sequentially; this crate is
-    /// tuned for flat data parallelism, not deep recursive `join` trees.
+    /// The calling thread usually runs `a` while a worker runs `b`.
+    ///
+    /// Called from inside a closure running on this pool, `b` is pushed onto
+    /// the current thread's work-stealing deque while it runs `a`; idle
+    /// threads steal it. This makes recursive divide-and-conquer parallel at
+    /// every level, without allocating: `b` stays on this stack frame.
     ///
     /// ```
     /// let pool = spindle::ThreadPool::builder().num_threads(2).build()?;
@@ -31,7 +34,12 @@ impl ThreadPool {
         RA: Send,
         RB: Send,
     {
+        if let Some(me) = self.current_participant() {
+            let registry = self.registry();
+            return registry.stealing().join(me, registry.spin(), a, b);
+        }
         if self.parallelism() == 1 {
+            // Single-threaded pool, or nested inside another pool's round.
             return (a(), b());
         }
         let job = JoinJob::new(a, b);

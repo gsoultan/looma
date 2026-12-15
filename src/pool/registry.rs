@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::context::{self, NestedGuard};
 use super::job::JobRef;
+use super::stealing::Stealing;
 use crate::sched::StealRange;
 use crate::sync::{CachePadded, CountLatch, EpochSignal, SpinPolicy};
 
@@ -32,6 +33,8 @@ pub(crate) struct Registry {
     submit: Mutex<()>,
     /// One steal range per participant (index 0 is the submitting thread).
     slots: Box<[CachePadded<StealRange>]>,
+    /// Work stealing for nested `join` calls.
+    stealing: Stealing,
     spin: SpinPolicy,
 }
 
@@ -62,6 +65,7 @@ impl Registry {
             slots: (0..participants)
                 .map(|_| CachePadded::new(StealRange::default()))
                 .collect(),
+            stealing: Stealing::new(participants),
             spin,
         }
     }
@@ -80,6 +84,14 @@ impl Registry {
         }
     }
 
+    pub(crate) fn stealing(&self) -> &Stealing {
+        &self.stealing
+    }
+
+    pub(crate) fn spin(&self) -> SpinPolicy {
+        self.spin
+    }
+
     /// Asks the workers to exit. They do so once they observe the signal.
     pub(crate) fn terminate(&self) {
         self.terminate.store(true, Ordering::Release);
@@ -88,7 +100,7 @@ impl Registry {
 
     /// Main loop of worker thread `index` (1-based; 0 is the submitter).
     pub(crate) fn worker_main(&self, index: usize) {
-        context::mark_worker_thread();
+        context::mark_worker_thread(self, index);
         let mut seen = 0;
         loop {
             seen = self.signal.wait_for_change(seen, self.spin);
@@ -109,6 +121,8 @@ impl Registry {
                     self.record_panic(payload);
                 }
             }
+            // Never unwinds: stolen jobs catch their own panics.
+            self.stealing.finish_and_help(index, self.spin);
             self.latch.count_down();
         }
     }
@@ -148,11 +162,14 @@ impl Session<'_> {
         // `latch.wait()`, so no worker is reading `job` (see `Registry::job`).
         unsafe { *registry.job.get() = Some(JobRef::new(job)) };
         registry.latch.reset(workers);
+        registry.stealing.reset_round();
         registry.signal.advance();
 
         let own = {
-            let _nested = NestedGuard::enter();
-            panic::catch_unwind(AssertUnwindSafe(|| job(0)))
+            let _nested = NestedGuard::enter(registry);
+            let own = panic::catch_unwind(AssertUnwindSafe(|| job(0)));
+            registry.stealing.finish_and_help(0, registry.spin);
+            own
         };
 
         // Must wait even if our own share panicked: workers still borrow `job`.

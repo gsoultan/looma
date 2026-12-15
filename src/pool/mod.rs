@@ -8,6 +8,8 @@ mod context;
 pub(crate) mod global;
 mod job;
 mod registry;
+mod stack_job;
+mod stealing;
 
 use core::fmt;
 use core::ops::Range;
@@ -54,6 +56,14 @@ impl ThreadPool {
         } else {
             self.num_threads()
         }
+    }
+
+    /// The participant index of the current thread if it is running inside
+    /// a round of this pool.
+    pub(crate) fn current_participant(&self) -> Option<usize> {
+        context::current()
+            .filter(|participant| participant.is_in(&self.registry))
+            .map(|participant| participant.index)
     }
 
     pub(crate) fn registry(&self) -> &Registry {

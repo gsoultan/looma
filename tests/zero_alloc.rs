@@ -42,6 +42,14 @@ fn allocations_during(f: impl FnOnce()) -> usize {
     ALLOCATIONS.load(Ordering::SeqCst) - before
 }
 
+fn fib(pool: &spindle::ThreadPool, n: u32) -> u64 {
+    if n < 2 {
+        return u64::from(n);
+    }
+    let (a, b) = pool.join(|| fib(pool, n - 1), || fib(pool, n - 2));
+    a + b
+}
+
 fn main() {
     let pool = spindle::ThreadPool::builder()
         .num_threads(4)
@@ -71,6 +79,7 @@ fn main() {
             u64::wrapping_add,
         ));
         black_box(pool.join(|| 1, || 2));
+        black_box(fib(&pool, 12));
         pool.run_all(&mut tasks);
         pool.broadcast(|ctx| {
             black_box(ctx.index());
@@ -89,5 +98,5 @@ fn main() {
         allocations, 0,
         "parallel calls allocated {allocations} times"
     );
-    println!("zero_alloc: ok (0 allocations across 1400 parallel calls)");
+    println!("zero_alloc: ok (0 allocations across 1600 parallel calls, including nested joins)");
 }
