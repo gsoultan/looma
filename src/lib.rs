@@ -160,16 +160,26 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod api;
+pub mod iter;
 mod pool;
 mod sched;
 mod stats;
 mod sync;
 
 pub use api::{
-    BroadcastContext, broadcast, fold_reduce, fold_reduce_deterministic, for_each, for_each_index,
-    for_each_mut, for_each_range, for_each_subslice_mut, join, map_reduce,
-    map_reduce_deterministic, run_all,
+    BroadcastContext, CancelToken, broadcast, fold_reduce, fold_reduce_deterministic, for_each,
+    for_each_index, for_each_mut, for_each_range, for_each_range_cancellable,
+    for_each_subslice_mut, join, map_reduce, map_reduce_deterministic, run_all,
 };
+
+/// The traits needed to use parallel iterators: `use looma::prelude::*;`.
+pub mod prelude {
+    pub use crate::iter::{
+        FromParallelIterator, IndexedParallelIterator, IntoParallelIterator,
+        IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator, ParallelSlice,
+        ParallelSliceMut,
+    };
+}
 pub use pool::{BuildError, ThreadPool, ThreadPoolBuilder, with_max_threads};
 #[cfg(feature = "stats")]
 pub use stats::WorkerStats;
@@ -177,5 +187,5 @@ pub use stats::WorkerStats;
 /// Number of threads in the global pool, creating it if necessary.
 #[must_use]
 pub fn current_num_threads() -> usize {
-    pool::global::get().num_threads()
+    pool::with_current(ThreadPool::num_threads)
 }

@@ -1,0 +1,490 @@
+// Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
+// SPDX-License-Identifier: MIT
+
+//! Parallel iterators: sources, adapters, consumers, early exit and
+//! cancellation, checked against their sequential counterparts.
+
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use looma::prelude::*;
+use looma::{CancelToken, ThreadPool};
+
+fn scaled(n: usize, miri: usize) -> usize {
+    if cfg!(miri) { miri } else { n }
+}
+
+fn pool() -> ThreadPool {
+    ThreadPool::builder().num_threads(4).build().unwrap()
+}
+
+/// Counts how many values are alive, to catch leaks and double drops.
+#[derive(Debug)]
+struct Tracked {
+    value: usize,
+    live: Arc<AtomicUsize>,
+}
+
+impl Tracked {
+    fn many(count: usize, live: &Arc<AtomicUsize>) -> Vec<Self> {
+        (0..count)
+            .map(|value| {
+                live.fetch_add(1, Ordering::Relaxed);
+                Self {
+                    value,
+                    live: Arc::clone(live),
+                }
+            })
+            .collect()
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn slice_sources_match_sequential() {
+    let pool = pool();
+    let n = scaled(10_000, 200);
+    let values: Vec<u64> = (0..n as u64).collect();
+    pool.install(|| {
+        assert_eq!(values.par_iter().sum::<u64>(), values.iter().sum::<u64>());
+        assert_eq!(
+            values.par_iter().copied().sum::<u64>(),
+            values.iter().sum::<u64>()
+        );
+        assert_eq!(values.par_iter().count(), n);
+        assert_eq!(values.par_iter().max(), values.iter().max());
+        assert_eq!(values.par_iter().min(), values.iter().min());
+        assert_eq!(
+            values.par_iter().map(|&x| x % 7).product::<u64>(),
+            values.iter().map(|&x| x % 7).product::<u64>()
+        );
+        assert_eq!(
+            values.par_iter().map(|&x| x * 3).reduce(|| 0, |a, b| a + b),
+            values.iter().map(|&x| x * 3).sum::<u64>()
+        );
+        // Ties may resolve to any of the maxima, so compare the key.
+        assert_eq!(
+            values
+                .par_iter()
+                .max_by_key(|&&x| x % 1000)
+                .map(|x| x % 1000),
+            values.iter().map(|x| x % 1000).max()
+        );
+        assert_eq!(
+            values.par_iter().min_by_key(|&&x| x.abs_diff(77)),
+            Some(&77)
+        );
+        let empty: [u64; 0] = [];
+        assert_eq!(empty.par_iter().max(), None);
+        assert_eq!(empty.par_iter().sum::<u64>(), 0);
+    });
+}
+
+#[test]
+fn mutable_sources_visit_every_item_once() {
+    let pool = pool();
+    let n = scaled(5000, 150);
+    let mut values = vec![1u32; n];
+    pool.install(|| {
+        values.par_iter_mut().for_each(|v| *v += 1);
+        values
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, v)| *v += u32::try_from(i).unwrap());
+        values
+            .par_chunks_mut(7)
+            .enumerate()
+            .for_each(|(chunk, items)| {
+                for item in items {
+                    *item += u32::try_from(chunk).unwrap();
+                }
+            });
+        let mut array = [1u8, 2, 3];
+        array.par_iter_mut().for_each(|v| *v *= 2);
+        assert_eq!(array, [2, 4, 6]);
+    });
+    for (i, &v) in values.iter().enumerate() {
+        assert_eq!(v as usize, 2 + i + i / 7);
+    }
+}
+
+#[test]
+fn chunks_cover_the_slice() {
+    let pool = pool();
+    let values: Vec<usize> = (0..scaled(1003, 103)).collect();
+    pool.install(|| {
+        for size in [1, 2, 7, 64, 5000] {
+            let lens: Vec<usize> = values.par_chunks(size).map(<[usize]>::len).collect();
+            let expected: Vec<usize> = values.chunks(size).map(<[usize]>::len).collect();
+            assert_eq!(lens, expected);
+            let total: usize = values
+                .par_chunks(size)
+                .map(|c| c.iter().sum::<usize>())
+                .sum();
+            assert_eq!(total, values.iter().sum::<usize>());
+        }
+    });
+}
+
+#[test]
+fn ranges_of_every_integer_type() {
+    let pool = pool();
+    pool.install(|| {
+        assert_eq!(
+            (0..200u8).into_par_iter().map(u64::from).sum::<u64>(),
+            19_900
+        );
+        assert_eq!(
+            (-100..100i8).into_par_iter().map(i64::from).sum::<i64>(),
+            -100
+        );
+        assert_eq!((-500..500i32).into_par_iter().count(), 1000);
+        assert_eq!(
+            (i64::MIN..i64::MIN + 100).into_par_iter().max(),
+            Some(i64::MIN + 99)
+        );
+        assert_eq!(
+            (u64::MAX - 50..u64::MAX).into_par_iter().min(),
+            Some(u64::MAX - 50)
+        );
+        assert_eq!((10..10usize).into_par_iter().count(), 0);
+        #[allow(clippy::reversed_empty_ranges)]
+        let backwards = (10..3isize).into_par_iter().count();
+        assert_eq!(backwards, 0);
+        let n = scaled(100_000, 500);
+        assert_eq!((0..n).into_par_iter().sum::<usize>(), n * (n - 1) / 2);
+        assert_eq!((0..n).into_par_iter().len(), n);
+    });
+}
+
+#[test]
+fn collect_preserves_order() {
+    let pool = pool();
+    let n = scaled(20_000, 300);
+    pool.install(|| {
+        let squares: Vec<usize> = (0..n).into_par_iter().map(|x| x * x).collect();
+        assert_eq!(squares, (0..n).map(|x| x * x).collect::<Vec<_>>());
+
+        let odd: Vec<usize> = (0..n).into_par_iter().filter(|x| x % 2 == 1).collect();
+        assert_eq!(odd, (0..n).filter(|x| x % 2 == 1).collect::<Vec<_>>());
+
+        let halves: Vec<String> = (0..n)
+            .into_par_iter()
+            .filter_map(|x| (x % 3 == 0).then(|| (x / 3).to_string()))
+            .collect();
+        assert_eq!(halves.len(), n.div_ceil(3));
+        assert!(halves.iter().enumerate().all(|(i, s)| *s == i.to_string()));
+
+        let none: Vec<usize> = (0..n).into_par_iter().filter(|_| false).collect();
+        assert!(none.is_empty());
+
+        let mut reused = Vec::with_capacity(n);
+        let before = reused.as_ptr();
+        (0..n)
+            .into_par_iter()
+            .map(|x| x + 1)
+            .collect_into_vec(&mut reused);
+        assert_eq!(reused.as_ptr(), before);
+        assert_eq!(reused, (1..=n).collect::<Vec<_>>());
+
+        let strings: Vec<String> = vec!["a".to_string(); 50].par_iter().cloned().collect();
+        assert_eq!(strings.len(), 50);
+    });
+}
+
+#[test]
+fn zip_and_enumerate() {
+    let pool = pool();
+    let n = scaled(4000, 120);
+    let a: Vec<usize> = (0..n).collect();
+    let b: Vec<usize> = (0..n + 500).map(|x| x * 2).collect();
+    pool.install(|| {
+        let dot: usize = a.par_iter().zip(b.par_iter()).map(|(x, y)| x * y).sum();
+        assert_eq!(dot, a.iter().zip(&b).map(|(x, y)| x * y).sum::<usize>());
+        assert_eq!(b.par_iter().zip(a.par_iter()).len(), n);
+        assert_eq!(a.par_iter().zip(0..5u8).count(), 5);
+
+        let indexed: Vec<(usize, usize)> = a.par_iter().copied().enumerate().collect();
+        assert!(indexed.iter().all(|&(i, x)| i == x));
+
+        let mut out = vec![0usize; n];
+        out.par_iter_mut()
+            .zip(a.par_iter())
+            .zip(b.par_iter())
+            .for_each(|((o, x), y)| *o = x + y);
+        assert!(out.iter().enumerate().all(|(i, &o)| o == 3 * i));
+    });
+}
+
+#[test]
+fn owned_items_are_moved_or_dropped_exactly_once() {
+    let pool = pool();
+    let n = scaled(3000, 130);
+    let live = Arc::new(AtomicUsize::new(0));
+    pool.install(|| {
+        // Consumed by value.
+        let total: usize = Tracked::many(n, &live)
+            .into_par_iter()
+            .map(|t| t.value)
+            .sum();
+        assert_eq!(total, n * (n - 1) / 2);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        // Collected: still alive, then dropped with the vector.
+        let kept: Vec<Tracked> = Tracked::many(n, &live)
+            .into_par_iter()
+            .filter(|t| t.value % 2 == 0)
+            .collect();
+        assert_eq!(live.load(Ordering::Relaxed), kept.len());
+        assert_eq!(kept.len(), n.div_ceil(2));
+        drop(kept);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        let moved: Vec<Tracked> = Tracked::many(n, &live).into_par_iter().collect();
+        assert!(moved.iter().enumerate().all(|(i, t)| t.value == i));
+        drop(moved);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        // Never driven.
+        drop(Tracked::many(n, &live).into_par_iter().map(|t| t.value));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        // Early exit drops the rest.
+        let found = Tracked::many(n, &live)
+            .into_par_iter()
+            .find_any(|t| t.value == n / 2);
+        assert_eq!(found.map(|t| t.value), Some(n / 2));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        assert!(
+            Tracked::many(n, &live)
+                .into_par_iter()
+                .any(|t| t.value == 3)
+        );
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        let first = Tracked::many(n, &live)
+            .into_par_iter()
+            .find_first(|t| t.value % 50 == 49);
+        assert_eq!(first.map(|t| t.value), Some(49));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        // The longer side of a zip is cut down.
+        let pairs = Tracked::many(n, &live)
+            .into_par_iter()
+            .zip(Tracked::many(n / 3, &live))
+            .count();
+        assert_eq!(pairs, n / 3);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        // Cancellation drops what it skips.
+        let token = CancelToken::new();
+        token.cancel();
+        assert_eq!(
+            Tracked::many(n, &live)
+                .into_par_iter()
+                .with_cancel(&token)
+                .count(),
+            0
+        );
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        // Zero-sized items.
+        assert_eq!(vec![(); n].into_par_iter().count(), n);
+        let units: Vec<()> = vec![(); n].into_par_iter().collect();
+        assert_eq!(units.len(), n);
+    });
+}
+
+#[test]
+fn early_exit_consumers_agree_with_sequential() {
+    let pool = pool();
+    let n = scaled(50_000, 700);
+    let values: Vec<usize> = (0..n).collect();
+    pool.install(|| {
+        for target in [0, 1, 63, 64, 65, n / 3, n / 2, n - 1] {
+            assert_eq!(values.par_iter().find_any(|&&x| x == target), Some(&target));
+            assert_eq!(
+                values.par_iter().position_any(|&x| x == target),
+                Some(target)
+            );
+            assert_eq!(
+                values.par_iter().find_first(|&&x| x >= target),
+                Some(&target)
+            );
+            assert_eq!(
+                values.par_iter().position_first(|&x| x >= target),
+                Some(target)
+            );
+            assert!(values.par_iter().any(|&x| x == target));
+            assert!(!values.par_iter().all(|&x| x != target));
+        }
+        assert_eq!(values.par_iter().find_any(|&&x| x == n), None);
+        assert_eq!(values.par_iter().find_first(|&&x| x == n), None);
+        assert_eq!(values.par_iter().position_first(|&x| x == n), None);
+        assert!(!values.par_iter().any(|&x| x == n));
+        assert!(values.par_iter().all(|&x| x < n));
+        assert!((0..0usize).into_par_iter().all(|_| false));
+        assert!(!(0..0usize).into_par_iter().any(|_| true));
+
+        // First among many matches, through a filter.
+        let first = values
+            .par_iter()
+            .filter(|&&x| x % 2 == 1)
+            .find_first(|&&x| x % 5 == 0);
+        assert_eq!(
+            first,
+            values
+                .iter()
+                .filter(|&&x| x % 2 == 1)
+                .find(|&&x| x % 5 == 0)
+        );
+        let found = values.par_iter().find_any(|&&x| x % 97 == 13).unwrap();
+        assert_eq!(found % 97, 13);
+    });
+}
+
+#[test]
+fn early_exit_skips_most_of_the_work() {
+    if cfg!(miri) {
+        return;
+    }
+    let pool = pool();
+    let n = 4_000_000usize;
+    let calls = AtomicUsize::new(0);
+    pool.install(|| {
+        let found = (0..n).into_par_iter().find_any(|&x| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            x % (n / 4) == 5
+        });
+        assert!(found.is_some());
+    });
+    assert!(calls.into_inner() < n / 100, "find_any did not stop early");
+}
+
+#[test]
+fn cancellation_stops_loops_and_iterators() {
+    let pool = pool();
+    let n = scaled(2_000_000, 5000);
+
+    let token = CancelToken::new();
+    let visited = AtomicUsize::new(0);
+    let finished = pool.for_each_range_cancellable(0..n, &token, |piece| {
+        visited.fetch_add(piece.len(), Ordering::Relaxed);
+        token.cancel();
+    });
+    assert!(!finished);
+    assert!(visited.into_inner() < n);
+
+    token.reset();
+    assert!(!token.is_cancelled());
+    let visited = AtomicUsize::new(0);
+    assert!(pool.for_each_range_cancellable(0..n, &token, |piece| {
+        visited.fetch_add(piece.len(), Ordering::Relaxed);
+    }));
+    assert_eq!(visited.into_inner(), n);
+
+    let seen = AtomicUsize::new(0);
+    pool.install(|| {
+        (0..n).into_par_iter().with_cancel(&token).for_each(|i| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            if i == n / 2 {
+                token.cancel();
+            }
+        });
+    });
+    assert!(token.is_cancelled());
+    assert!(seen.into_inner() < n);
+
+    // A token cancelled from another thread.
+    let token = CancelToken::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| token.cancel());
+        pool.install(|| {
+            while (0..1000usize).into_par_iter().with_cancel(&token).count() == 1000 {
+                std::hint::spin_loop();
+            }
+        });
+    });
+}
+
+#[test]
+fn pool_selection_follows_install_and_nesting() {
+    let two = ThreadPool::builder().num_threads(2).build().unwrap();
+    let three = ThreadPool::builder().num_threads(3).build().unwrap();
+    assert_eq!(two.install(looma::current_num_threads), 2);
+    assert_eq!(three.install(|| two.install(looma::current_num_threads)), 2);
+    assert_eq!(
+        three.install(|| {
+            let inner = two.install(looma::current_num_threads);
+            (inner, looma::current_num_threads())
+        }),
+        (2, 3)
+    );
+    // Inside a parallel closure, the enclosing pool is the current one,
+    // even when another pool was installed around the call.
+    two.install(|| {
+        three.for_each_index(0..6, |_| assert_eq!(looma::current_num_threads(), 3));
+        assert_eq!(looma::current_num_threads(), 2);
+    });
+    // Nested iterators run on the enclosing pool and stay correct.
+    let n = scaled(200, 20);
+    let total: usize = three.install(|| {
+        (0..n)
+            .into_par_iter()
+            .map(|i| (0..n).into_par_iter().map(|j| i * j).sum::<usize>())
+            .sum()
+    });
+    assert_eq!(total, (n * (n - 1) / 2).pow(2));
+    // A panic inside `install` restores the previous pool.
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        two.install(|| three.install(|| panic!("boom")));
+    }));
+    assert!(result.is_err());
+    assert_eq!(two.install(looma::current_num_threads), 2);
+}
+
+#[test]
+fn panics_propagate_and_the_pool_recovers() {
+    let pool = pool();
+    let live = Arc::new(AtomicUsize::new(0));
+    for _ in 0..scaled(20, 3) {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            pool.install(|| {
+                Tracked::many(500, &live).into_par_iter().for_each(|t| {
+                    assert!(t.value != 250, "boom");
+                });
+            });
+        }));
+        assert!(result.is_err());
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            pool.install(|| {
+                (0..500usize)
+                    .into_par_iter()
+                    .map(|x| 10 / (x % 100))
+                    .collect::<Vec<_>>()
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            pool.install(|| (0..100usize).into_par_iter().sum::<usize>()),
+            4950
+        );
+    }
+}
+
+#[test]
+fn runs_on_the_global_pool_by_default() {
+    let n = scaled(10_000, 100);
+    assert_eq!((0..n).into_par_iter().filter(|x| x % 2 == 0).count(), n / 2);
+    let mut values = vec![0usize; n];
+    values.par_iter_mut().enumerate().for_each(|(i, v)| *v = i);
+    assert_eq!(
+        values.par_iter().position_first(|&v| v == n - 1),
+        Some(n - 1)
+    );
+}

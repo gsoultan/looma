@@ -4,7 +4,7 @@
 use core::ops::Range;
 use core::slice;
 
-use crate::pool::{ThreadPool, global};
+use crate::pool::{self, ThreadPool};
 
 impl ThreadPool {
     /// Calls `f(i)` for every `i` in `range`, in parallel.
@@ -106,27 +106,27 @@ impl<T> SendPtr<T> {
 // sound to send to (and therefore share among) other threads when `T: Send`.
 unsafe impl<T: Send> Sync for SendPtr<T> {}
 
-/// Calls `f(i)` for every `i` in `range` on the global pool.
+/// Calls `f(i)` for every `i` in `range` on the current pool.
 ///
 /// See [`ThreadPool::for_each_index`].
 pub fn for_each_index<F>(range: Range<usize>, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    global::get().for_each_index(range, f);
+    pool::with_current(|pool| pool.for_each_index(range, f));
 }
 
-/// Calls `f` on disjoint sub-ranges covering `range` on the global pool.
+/// Calls `f` on disjoint sub-ranges covering `range` on the current pool.
 ///
 /// See [`ThreadPool::for_each_range`].
 pub fn for_each_range<F>(range: Range<usize>, f: F)
 where
     F: Fn(Range<usize>) + Sync,
 {
-    global::get().for_each_range(range, f);
+    pool::with_current(|pool| pool.for_each_range(range, f));
 }
 
-/// Calls `f` on every element of `items` on the global pool.
+/// Calls `f` on every element of `items` on the current pool.
 ///
 /// See [`ThreadPool::for_each`].
 pub fn for_each<T, F>(items: &[T], f: F)
@@ -134,10 +134,10 @@ where
     T: Sync,
     F: Fn(&T) + Sync,
 {
-    global::get().for_each(items, f);
+    pool::with_current(|pool| pool.for_each(items, f));
 }
 
-/// Calls `f` on every element of `items`, mutably, on the global pool.
+/// Calls `f` on every element of `items`, mutably, on the current pool.
 ///
 /// See [`ThreadPool::for_each_mut`].
 pub fn for_each_mut<T, F>(items: &mut [T], f: F)
@@ -145,7 +145,7 @@ where
     T: Send,
     F: Fn(&mut T) + Sync,
 {
-    global::get().for_each_mut(items, f);
+    pool::with_current(|pool| pool.for_each_mut(items, f));
 }
 
 /// Calls `f(offset, piece)` on disjoint sub-slices of `items` on the global
@@ -157,5 +157,5 @@ where
     T: Send,
     F: Fn(usize, &mut [T]) + Sync,
 {
-    global::get().for_each_subslice_mut(items, f);
+    pool::with_current(|pool| pool.for_each_subslice_mut(items, f));
 }

@@ -5,6 +5,7 @@
 
 mod builder;
 mod context;
+pub(crate) use context::with_current;
 pub use context::with_max_threads;
 pub(crate) mod global;
 mod job;
@@ -107,7 +108,7 @@ impl ThreadPool {
             return;
         }
 
-        let session = self.registry.begin();
+        let session = self.registry.begin(self);
         let mut base = range.start;
         while base < range.end {
             let round = (range.end - base).min(sched::MAX_ROUND);
