@@ -267,7 +267,8 @@ git tag v0.1.0 && git push origin v0.1.0
 ```
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the
-full CI suite and publishes to crates.io.
+full CI suite and publishes to crates.io through Trusted Publishing, so no
+API token is stored in the repository.
 
 ## License
 

@@ -58,8 +58,9 @@ jobs:
     environment: release
     permissions:
       contents: read
-      # Needed only for Trusted Publishing (see below):
-      # id-token: write
+      # Lets this job, and only this job, request the OIDC token that
+      # crates.io exchanges for a short-lived publish token.
+      id-token: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -68,18 +69,14 @@ jobs:
         with:
           toolchain: stable
 
-      # To switch to Trusted Publishing (no stored token): link this
-      # repository, the `release.yml` workflow and the `release` environment
-      # under the crate's settings on crates.io, uncomment `id-token: write`
-      # above and the step below, use its token in the publish step, and
-      # delete the CARGO_REGISTRY_TOKEN secret.
-      #
-      # - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-      #   id: auth
+      # Trusted Publishing: no long-lived token is stored anywhere. crates.io
+      # trusts this repository, this workflow file and the `release`
+      # environment (configured under the crate's settings on crates.io) and
+      # hands out a token that expires shortly after the job ends.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
 
       - name: Publish to crates.io
         run: cargo publish --locked
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          # With Trusted Publishing instead:
-          # CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
