@@ -4,7 +4,7 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.1] - 2026-12-15
+## [0.2.0] - 2026-12-15
 
 No dependencies: looma now builds from the standard library alone.
 
@@ -54,5 +54,5 @@ First release.
 - No heap allocation per parallel call, checked by a counting-allocator
   test; unsafe code checked with Miri, lock-free structures with loom.
 
-[0.1.1]: https://github.com/gsoultan/looma/releases/tag/v0.1.1
+[0.2.0]: https://github.com/gsoultan/looma/releases/tag/v0.2.0
 [0.1.0]: https://github.com/gsoultan/looma/releases/tag/v0.1.0
