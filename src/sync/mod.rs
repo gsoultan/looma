@@ -30,8 +30,8 @@ pub(crate) use spin::SpinPolicy;
 /// Only the lock-free scheduler structures go through this shim: the parking
 /// primitives rely on `futex`, which loom cannot model.
 pub(crate) mod atomic {
-    #[cfg(loom)]
+    #[cfg(all(test, loom))]
     pub(crate) use loom::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU64, Ordering, fence};
-    #[cfg(not(loom))]
+    #[cfg(not(all(test, loom)))]
     pub(crate) use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU64, Ordering, fence};
 }

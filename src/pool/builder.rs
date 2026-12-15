@@ -177,52 +177,46 @@ impl Error for BuildError {
     }
 }
 
-/// Core ids to pin workers to; empty when pinning is off or unsupported.
-struct CoreIds {
-    #[cfg(feature = "affinity")]
-    ids: Vec<core_affinity::CoreId>,
-}
-
+/// CPUs to pin workers to; empty when pinning is off or unsupported.
 #[cfg(feature = "affinity")]
-type Core = Option<core_affinity::CoreId>;
+struct CoreIds(super::affinity::Cores);
 #[cfg(not(feature = "affinity"))]
-type Core = Option<()>;
+struct CoreIds;
 
 impl CoreIds {
     #[cfg(feature = "affinity")]
     fn detect(enabled: bool) -> Self {
-        let ids = if enabled {
-            core_affinity::get_core_ids().unwrap_or_default()
+        Self(if enabled {
+            super::affinity::Cores::detect()
         } else {
-            Vec::new()
-        };
-        Self { ids }
+            super::affinity::Cores::none()
+        })
     }
 
     #[cfg(not(feature = "affinity"))]
     fn detect(_enabled: bool) -> Self {
-        Self {}
+        Self
     }
 
     #[cfg(feature = "affinity")]
-    fn get(&self, index: usize) -> Core {
-        (!self.ids.is_empty()).then(|| self.ids[index % self.ids.len()])
+    fn get(&self, index: usize) -> Option<usize> {
+        self.0.get(index)
     }
 
     #[cfg(not(feature = "affinity"))]
     #[allow(clippy::unused_self)]
-    fn get(&self, _index: usize) -> Core {
+    fn get(&self, _index: usize) -> Option<usize> {
         None
     }
 
     #[cfg(feature = "affinity")]
-    fn pin(core: Core) {
-        if let Some(core) = core {
+    fn pin(core: Option<usize>) {
+        if let Some(cpu) = core {
             // Best effort: an unpinned worker is still correct.
-            let _ = core_affinity::set_for_current(core);
+            super::affinity::pin_current(cpu);
         }
     }
 
     #[cfg(not(feature = "affinity"))]
-    fn pin(_core: Core) {}
+    fn pin(_core: Option<usize>) {}
 }
