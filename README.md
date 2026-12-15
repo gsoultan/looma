@@ -1,8 +1,58 @@
 # looma
 
-A zero-allocation data-parallel runtime for Rust, tuned for flat loops:
-lower dispatch latency and less CPU per call than a general work-stealing
-scheduler.
+[![crates.io](https://img.shields.io/crates/v/looma.svg)](https://crates.io/crates/looma)
+[![docs.rs](https://docs.rs/looma/badge.svg)](https://docs.rs/looma)
+[![CI](https://github.com/gsoultan/looma/actions/workflows/ci.yml/badge.svg)](https://github.com/gsoultan/looma/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+A zero-allocation data-parallel runtime for Rust: parallel loops,
+reductions and `join` with lower dispatch latency and less CPU per call
+than a general work-stealing scheduler.
+
+## Benchmarks
+
+looma against rayon 1.12, both on their default global pool of 4 threads
+(4-core Intel Xeon @ 2.1 GHz cloud VM, Linux, Rust 1.97, criterion medians):
+
+| Benchmark | rayon | looma | looma vs rayon |
+|---|---:|---:|---:|
+| sum 1k `u64` | 40.0 µs | 4.90 µs | **8.2x faster** |
+| sum 100k `u64` | 47.4 µs | 11.6 µs | **4.1x faster** |
+| map 1k `f32` in place | 35.7 µs | 6.16 µs | **5.8x faster** |
+| batch of 64 tasks | 104 µs | 39.5 µs | **2.6x faster** |
+| nested loops, 256 rows x 4,096 | 200 µs | 141 µs | **1.42x faster** |
+| nested loops, 2 rows x 1,000,000 | 245 µs | 169 µs | **1.44x faster** |
+| `join` of two 1M sums | 486 µs | 413 µs | 1.18x faster |
+| map 1M `f32` in place | 1.07 ms | 915 µs | 1.17x faster |
+| sum 10M `u64` | 944 µs | 1.00 ms | tie (memory-bound) |
+| skewed work, 20k items | 850 µs | 820 µs | tie |
+| recursive `join`, fib(30) | 929 µs | 883 µs | tie |
+
+CPU time per call, summed over all threads, and heap allocations:
+
+| Workload | rayon CPU | looma CPU | rayon allocs | looma allocs |
+|---|---:|---:|---:|---:|
+| sum 1k `u64` | 103 µs | 12.7 µs | 0 | 0 |
+| sum 100k `u64` | 157 µs | 31.5 µs | 0 | 0 |
+| `join` of two 50k sums | 128 µs | 43.1 µs | 0 | 0 |
+| batch of 64 tasks | 138 µs | 30.9 µs | 64 | 0 |
+
+The VM's speed drifts by 10–15% between runs, so treat differences under
+about 10% as noise. Tiny loops are still fastest sequentially (summing 1k
+integers takes about 120 ns on one core). Full tables, two-core results
+and notes are in [`BENCHMARKS.md`](BENCHMARKS.md). Reproduce with:
+
+```sh
+cargo bench --bench vs_rayon           # criterion timings
+cargo run --release --example compare  # wall time, CPU time and allocations
+```
+
+## Usage
+
+```toml
+[dependencies]
+looma = "0.1"
+```
 
 ```rust
 let data: Vec<u64> = (0..1_000_000).collect();
@@ -32,7 +82,7 @@ let (a, b) = looma::join(|| 1 + 1, || "two");
 | `map_reduce(range, identity, map, reduce)` | map each index, combine |
 | `fold_reduce(range, identity, fold, reduce)` | fold contiguous pieces, combine |
 | `map_reduce_deterministic(range, chunk_len, ..)` / `fold_reduce_deterministic(..)` | same, with bit-identical results for any thread count |
-| `join(a, b)` | run two closures in parallel; nested calls use work stealing |
+| `join(a, b)` | run two closures in parallel; recursion is parallel at every level |
 | `run_all(&mut [F])` | run a batch of tasks with one wake-up |
 | `broadcast(f)` | run `f` once on every thread |
 | `with_max_threads(n, f)` | cap the threads used by every call made inside `f` |
@@ -41,6 +91,21 @@ Every free function uses a lazily created global pool. The same methods
 exist on `ThreadPool`, which you configure with `ThreadPool::builder()`
 (thread count, spin budget, stack size, and core pinning with the
 `affinity` feature).
+
+### Nested parallelism
+
+Any of these calls can be made from inside another one. The inner call
+shares the pool's threads through work stealing instead of running
+sequentially, and still allocates nothing:
+
+```rust
+let total = looma::map_reduce(
+    0..rows.len(),
+    || 0u64,
+    |r| looma::map_reduce(0..rows[r].len(), || 0u64, |c| rows[r][c], |a, b| a + b),
+    |a, b| a + b,
+);
+```
 
 ### Deterministic reductions
 
@@ -95,11 +160,11 @@ src/
 │   ├── batch.rs      run_all
 │   └── broadcast.rs  broadcast
 ├── pool/             the runtime
-│   ├── mod.rs        ThreadPool and the split/fold dispatch core
+│   ├── mod.rs        ThreadPool, the split/fold dispatch core, nested splitting
 │   ├── builder.rs    ThreadPoolBuilder, BuildError, core pinning
 │   ├── registry.rs   shared state, worker loop, submission sessions
 │   ├── job.rs        type-erased stack job reference
-│   ├── stack_job.rs  stealable stack job for nested join
+│   ├── stack_job.rs  stealable stack job for nested calls
 │   ├── stealing.rs   per-thread deques, help loop, nested join
 │   ├── context.rs    current participant, thread budgets
 │   └── global.rs     global pool
@@ -118,39 +183,31 @@ src/
 
 ### Trade-offs
 
-* **Nested `join` uses work stealing; other nested calls run sequentially.**
-  A `join` inside a parallel closure pushes its second half onto a bounded,
-  preallocated per-thread deque that idle threads steal from, so recursive
-  divide-and-conquer scales. A nested loop or reduction runs on the current
-  thread, since the outer call already uses every thread.
+* **Nested calls share the enclosing call's threads.** A `join`, loop or
+  reduction inside a parallel closure pushes work onto a bounded,
+  preallocated per-thread deque that idle threads steal from. Nested loops
+  split lazily, so they cost little when every thread is already busy.
+  A nested `broadcast`, and a call on a different pool, run on the current
+  thread.
 * **One round at a time per pool.** Calls from different external threads
   queue on a lock rather than interleave.
 * **`reduce` must be associative and commutative.** Pieces are combined in
   whatever order threads finish.
 
-## Benchmarks
-
-4-core Intel Xeon @ 2.1 GHz cloud VM (no SMT), Linux, Rust 1.97, rayon
-1.12, both runtimes using their default global pool of 4 threads. See
-[`BENCHMARKS.md`](BENCHMARKS.md) for the full tables and how to reproduce
-them.
-
-```sh
-cargo bench --bench vs_rayon           # criterion timings
-cargo run --release --example compare  # wall time, CPU time and allocations
-```
-
 ## Verification
 
 * `cargo test`: unit and integration tests, including panic propagation,
   nested calls and concurrent submitters.
-* `tests/zero_alloc.rs`: a counting global allocator asserts that 2,000
-  parallel calls across every API (nested joins, deterministic reductions
-  and thread budgets included) make **zero** heap allocations.
+* `tests/zero_alloc.rs`: a counting global allocator asserts that 2,200
+  parallel calls across every API (nested joins, nested loops,
+  deterministic reductions and thread budgets included) make **zero** heap
+  allocations.
+* `tests/nested_loops.rs`: loops and reductions inside other parallel
+  calls, including thread spread, budgets and panics.
 * `tests/features.rs`: deterministic reductions, budgets and stats, alone
   and combined.
 * `cargo +nightly miri test --all-features --lib --test correctness --test
-  panics --test nested_join --test features`: checks the unsafe code (stack
+  panics --test nested_join --test nested_loops --test features`: checks the unsafe code (stack
   jobs, stolen jobs, disjoint sub-slices, `UnsafeCell` protocols).
 * `RUSTFLAGS="--cfg loom" cargo test --release --lib loom`: exhaustively
   model-checks the lock-free steal range and the job deque.

@@ -48,7 +48,7 @@ impl ThreadPool {
         let job = JoinJob::new(a, b);
         self.registry()
             .begin()
-            .run(active, true, &|_| job.run_unclaimed());
+            .run(active, &|_| job.run_unclaimed());
         job.into_results()
     }
 }

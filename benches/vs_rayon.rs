@@ -217,6 +217,60 @@ fn join(c: &mut Criterion) {
     group.finish();
 }
 
+/// Row sums of a matrix: an outer loop over rows with a parallel inner
+/// reduction per row. `wide` has many short rows (the outer loop alone
+/// fills every core); `tall` has two long rows (only the inner loops can).
+fn nested(c: &mut Criterion) {
+    let mut group = c.benchmark_group("nested_loops");
+    for (name, rows, cols) in [
+        ("wide_256x4096", 256usize, 4096usize),
+        ("tall_2x1000000", 2, 1_000_000),
+    ] {
+        let matrix: Vec<Vec<u64>> = (0..rows)
+            .map(|row| (0..cols).map(|col| (row * col) as u64).collect())
+            .collect();
+        group.bench_function(format!("{name}/sequential"), |b| {
+            b.iter(|| {
+                black_box(
+                    matrix
+                        .iter()
+                        .map(|row| row.iter().sum::<u64>())
+                        .fold(0u64, u64::wrapping_add),
+                )
+            });
+        });
+        group.bench_function(format!("{name}/rayon"), |b| {
+            b.iter(|| {
+                black_box(
+                    matrix
+                        .par_iter()
+                        .map(|row| row.par_iter().sum::<u64>())
+                        .reduce(|| 0u64, u64::wrapping_add),
+                )
+            });
+        });
+        group.bench_function(format!("{name}/looma"), |b| {
+            b.iter(|| {
+                black_box(looma::map_reduce(
+                    0..matrix.len(),
+                    || 0u64,
+                    |row| {
+                        let row = &matrix[row];
+                        looma::fold_reduce(
+                            0..row.len(),
+                            || 0u64,
+                            |acc, piece| acc + row[piece].iter().sum::<u64>(),
+                            |a, b| a + b,
+                        )
+                    },
+                    u64::wrapping_add,
+                ))
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     sum,
@@ -224,6 +278,7 @@ criterion_group!(
     map_in_place,
     skewed,
     batch,
-    join
+    join,
+    nested
 );
 criterion_main!(benches);

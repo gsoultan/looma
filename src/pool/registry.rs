@@ -37,7 +37,7 @@ pub(crate) struct Registry {
     submit: Mutex<()>,
     /// One steal range per participant (index 0 is the submitting thread).
     slots: Box<[CachePadded<StealRange>]>,
-    /// Work stealing for nested `join` calls.
+    /// Work stealing for nested parallel calls.
     stealing: Stealing,
     stats: Stats,
     spin: SpinPolicy,
@@ -176,10 +176,7 @@ impl Session<'_> {
     ///
     /// If any participant panics, the first panic is resumed here after all
     /// participants have finished.
-    ///
-    /// `expect_nested` says whether `job` is expected to call `join`; it
-    /// keeps participants that finish early around to steal nested jobs.
-    pub(crate) fn run<F: Fn(usize) + Sync>(&self, active: usize, expect_nested: bool, job: &F) {
+    pub(crate) fn run<F: Fn(usize) + Sync>(&self, active: usize, job: &F) {
         let registry = self.registry;
         debug_assert!((1..=registry.participants()).contains(&active));
         let workers = u32::try_from(registry.participants() - 1)
@@ -190,7 +187,7 @@ impl Session<'_> {
         unsafe { *registry.job.get() = Some(JobRef::new(job)) };
         registry.latch.reset(workers);
         registry.active.store(active, Ordering::Relaxed);
-        registry.stealing.reset_round(active, expect_nested);
+        registry.stealing.reset_round(active);
         registry.signal.advance();
 
         let own = {

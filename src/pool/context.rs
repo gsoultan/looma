@@ -3,9 +3,8 @@
 
 //! Tracks which pool participant, if any, the current thread is.
 //!
-//! Nested `join` calls use this to push work onto the current participant's
-//! deque. Other nested parallel calls run sequentially on the calling
-//! thread: the outer call already keeps every core busy.
+//! Nested calls use this to push work onto the current participant's deque
+//! instead of starting a new round.
 
 use core::ptr::NonNull;
 use std::cell::Cell;
@@ -46,8 +45,10 @@ pub(crate) fn max_threads() -> Option<usize> {
 ///
 /// This caps how many cores a call may occupy without building a separate
 /// pool, for example to leave room for other work. `0` is treated as `1`.
-/// Budgets nest: the innermost one applies. Nested `join` calls inherit the
-/// budget of the call that started the parallel work.
+/// Budgets nest: the innermost one applies. Calls nested inside a parallel
+/// closure share the threads of the call that started the parallel work,
+/// so they inherit its budget; a budget of 1 set inside the closure makes
+/// them run on the current thread only.
 ///
 /// ```
 /// let pool = looma::ThreadPool::builder().num_threads(4).build()?;

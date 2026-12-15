@@ -3,9 +3,14 @@
 
 //! # looma
 //!
-//! A data-parallel runtime built for throughput on flat loops: no heap
-//! allocation per call, no work-stealing deques, and idle threads that go
-//! to sleep instead of burning CPU.
+//! A data-parallel runtime built for throughput: parallel loops,
+//! reductions and `join` with no heap allocation per call, low dispatch
+//! latency, and idle threads that go to sleep instead of burning CPU.
+//!
+//! ## Quick start
+//!
+//! Every operation is a free function that runs on a lazily created global
+//! pool, sized to the number of available cores:
 //!
 //! ```
 //! let data: Vec<u64> = (0..1_000_000).collect();
@@ -17,6 +22,71 @@
 //! );
 //! assert_eq!(sum, 499_999_500_000);
 //! ```
+//!
+//! Mutate a slice in place, or run two things at once:
+//!
+//! ```
+//! let mut values = vec![1.0f32; 10_000];
+//! looma::for_each_mut(&mut values, |x| *x = x.mul_add(0.5, 1.0));
+//! assert!(values.iter().all(|&x| x == 1.5));
+//!
+//! let (evens, odds) = looma::join(
+//!     || (0..1000u32).filter(|n| n % 2 == 0).count(),
+//!     || (0..1000u32).filter(|n| n % 2 == 1).count(),
+//! );
+//! assert_eq!((evens, odds), (500, 500));
+//! ```
+//!
+//! Recursive divide-and-conquer is parallel at every level:
+//!
+//! ```
+//! fn sum(values: &[u64]) -> u64 {
+//!     if values.len() <= 1024 {
+//!         return values.iter().sum();
+//!     }
+//!     let (left, right) = values.split_at(values.len() / 2);
+//!     let (a, b) = looma::join(|| sum(left), || sum(right));
+//!     a + b
+//! }
+//! let values: Vec<u64> = (0..100_000).collect();
+//! assert_eq!(sum(&values), 4_999_950_000);
+//! ```
+//!
+//! For a dedicated pool, build a [`ThreadPool`]; it has the same
+//! operations as methods:
+//!
+//! ```
+//! let pool = looma::ThreadPool::builder().num_threads(2).build()?;
+//! let max = pool.map_reduce(0..1000, || 0usize, |i| i % 37, |a, b| a.max(b));
+//! assert_eq!(max, 36);
+//! # Ok::<(), looma::BuildError>(())
+//! ```
+//!
+//! ## Choosing an operation
+//!
+//! | Goal | Use |
+//! |---|---|
+//! | Run a side effect per index or element | [`for_each_index`], [`for_each`], [`for_each_mut`] |
+//! | Process contiguous blocks (vectorizable) | [`for_each_range`], [`for_each_subslice_mut`] |
+//! | Combine a value per index | [`map_reduce`] |
+//! | Combine a value per contiguous block | [`fold_reduce`] |
+//! | Same result bits on every run and thread count | [`map_reduce_deterministic`], [`fold_reduce_deterministic`] |
+//! | Two tasks, or recursive divide-and-conquer | [`join`] |
+//! | A batch of unrelated tasks | [`run_all`] |
+//! | Once on every thread | [`broadcast`] |
+//! | Cap the threads a region may use | [`with_max_threads`] |
+//!
+//! Reductions require `reduce` to be associative and commutative (the
+//! deterministic variants only need associativity), and `identity()` to be
+//! its identity element.
+//!
+//! ## Cargo features
+//!
+//! * `stats`: live per-thread counters through `ThreadPool::worker_stats`,
+//!   `ThreadPool::total_stats` and `ThreadPool::reset_stats`. Off by
+//!   default; without it the counters compile to nothing.
+//! * `affinity`: `ThreadPoolBuilder::pin_threads` pins each worker to a
+//!   core.
 //!
 //! ## How it works
 //!
@@ -41,10 +111,29 @@
 //! steal it, so recursive divide-and-conquer is parallel at every level.
 //! The job stays on the caller's stack: nested joins do not allocate.
 //!
-//! Other parallel calls made from inside a parallel closure (loops,
-//! reductions, broadcasts) run sequentially on the current thread. The
-//! outer call already occupies every thread, and this keeps the runtime
-//! simple and deadlock-free.
+//! Loops and reductions called from inside a parallel closure are parallel
+//! too. They are built on the same deques with *lazy splitting*: a nested
+//! loop offers the back half of its range to other threads and only splits
+//! again once that offer has been taken. When every thread is busy a nested
+//! loop therefore costs a handful of joins; when threads are idle (say the
+//! outer loop has two items on an eight-core machine) the inner loops spread
+//! over all of them.
+//!
+//! ```
+//! let rows: Vec<Vec<u64>> = (0..8).map(|r| (0..1000).map(|c| r * c).collect()).collect();
+//! let total = looma::map_reduce(
+//!     0..rows.len(),
+//!     || 0u64,
+//!     // The inner reduction is parallel as well.
+//!     |r| looma::map_reduce(0..rows[r].len(), || 0u64, |c| rows[r][c], |a, b| a + b),
+//!     |a, b| a + b,
+//! );
+//! assert_eq!(total, (0..8).map(|r| r * 499_500).sum::<u64>());
+//! ```
+//!
+//! Two cases stay sequential on the calling thread: a nested [`broadcast`],
+//! and a call on a *different* pool than the one running the enclosing
+//! closure.
 //!
 //! ## More than rayon offers
 //!
@@ -64,9 +153,11 @@
 //!
 //! * `api`: the public parallel operations (re-exported at the crate root).
 //! * `pool`: thread pool, worker loop, builder and global pool.
-//! * `sched`: static partitioning and range stealing.
+//! * `sched`: static partitioning, range stealing and the job deque.
 //! * `sync`: cache padding, epoch signal and latch built on futexes.
 //! * `stats`: live counters, compiled out unless the `stats` feature is on.
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod api;
 mod pool;
