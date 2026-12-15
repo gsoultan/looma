@@ -4,7 +4,8 @@
 //! Public parallel operations.
 //!
 //! Each operation is a method on [`ThreadPool`](crate::ThreadPool) plus a
-//! free function of the same name that uses the global pool.
+//! free function of the same name that uses the current pool (the global
+//! one unless a pool was installed).
 
 mod batch;
 mod broadcast;

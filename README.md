@@ -5,14 +5,19 @@
 [![CI](https://github.com/gsoultan/looma/actions/workflows/ci.yml/badge.svg)](https://github.com/gsoultan/looma/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A zero-allocation data-parallel runtime for Rust: parallel loops,
-reductions and `join` with lower dispatch latency and less CPU per call
-than a general work-stealing scheduler.
+A zero-allocation data-parallel runtime for Rust: parallel iterators,
+loops, reductions and `join` with lower dispatch latency and less CPU per
+call than a general work-stealing scheduler.
 
 * **Zero allocation per call.** Jobs live on the caller's stack. A
   counting-allocator test enforces it across every API.
 * **Fast dispatch.** Starting a parallel call is one atomic increment;
-  small and medium loops run 4–8x faster than on rayon.
+  small and medium loops run 6–9x faster than on rayon.
+* **Parallel iterators.** `par_iter()`, `map`, `filter`, `sum`, `collect`
+  and friends under the same names as rayon; see
+  [MIGRATION.md](MIGRATION.md).
+* **Early exit and cancellation.** `find_any`, `find_first`, `any`, `all`
+  and a `CancelToken` stop every thread as soon as the answer is known.
 * **Less CPU.** Idle threads spin briefly, then sleep on a futex.
 * **Nested parallelism.** Loops, reductions and `join` can be called from
   inside each other and share the pool through work stealing.
@@ -26,34 +31,38 @@ than a general work-stealing scheduler.
 ## Benchmarks
 
 looma against rayon 1.12, both on their default global pool of 4 threads
-(4-core Intel Xeon @ 2.1 GHz cloud VM, Linux, Rust 1.97, criterion medians):
+(4-core Intel Xeon @ 2.1 GHz cloud VM, Linux, Rust 1.100, criterion medians):
 
 | Benchmark | rayon | looma | looma vs rayon |
 |---|---:|---:|---:|
-| sum 1k `u64` | 40.0 µs | 4.90 µs | **8.2x faster** |
-| sum 100k `u64` | 47.4 µs | 11.6 µs | **4.1x faster** |
-| map 1k `f32` in place | 35.7 µs | 6.16 µs | **5.8x faster** |
-| batch of 64 tasks | 104 µs | 39.5 µs | **2.6x faster** |
-| nested loops, 256 rows x 4,096 | 200 µs | 141 µs | **1.42x faster** |
-| nested loops, 2 rows x 1,000,000 | 245 µs | 169 µs | **1.44x faster** |
-| `join` of two 1M sums | 486 µs | 413 µs | 1.18x faster |
-| map 1M `f32` in place | 1.07 ms | 915 µs | 1.17x faster |
-| sum 10M `u64` | 944 µs | 1.00 ms | tie (memory-bound) |
-| skewed work, 20k items | 850 µs | 820 µs | tie |
-| recursive `join`, fib(30) | 929 µs | 883 µs | tie |
+| sum 1k `u64` | 38.5 µs | 4.35 µs | **8.9x faster** |
+| sum 100k `u64` | 34.3 µs | 5.67 µs | **6.0x faster** |
+| map 1k `f32` in place | 37.1 µs | 6.08 µs | **6.1x faster** |
+| batch of 64 tasks | 78.7 µs | 27.2 µs | **2.9x faster** |
+| `par_iter().sum()`, 1M `u64` | 145 µs | 51.2 µs | **2.8x faster** |
+| `par_iter_mut().for_each`, 1M | 257 µs | 103 µs | **2.5x faster** |
+| `par_iter().map().collect()`, 1M | 271 µs | 162 µs | **1.67x faster** |
+| `par_iter().find_any()`, 1M | 113 µs | 72.3 µs | **1.56x faster** |
+| nested loops, 256 rows x 4,096 | 202 µs | 103 µs | **1.97x faster** |
+| nested loops, 2 rows x 1,000,000 | 240 µs | 166 µs | **1.44x faster** |
+| `join` of two 1M sums | 503 µs | 466 µs | tie |
+| map 1M `f32` in place | 752 µs | 706 µs | tie |
+| sum 10M `u64` | 857 µs | 941 µs | tie (memory-bound) |
+| skewed work, 20k items | 578 µs | 572 µs | tie |
+| recursive `join`, fib(30) | 460 µs | 419 µs | tie |
 
 CPU time per call, summed over all threads, and heap allocations:
 
 | Workload | rayon CPU | looma CPU | rayon allocs | looma allocs |
 |---|---:|---:|---:|---:|
-| sum 1k `u64` | 103 µs | 12.7 µs | 0 | 0 |
-| sum 100k `u64` | 157 µs | 31.5 µs | 0 | 0 |
-| `join` of two 50k sums | 128 µs | 43.1 µs | 0 | 0 |
-| batch of 64 tasks | 138 µs | 30.9 µs | 64 | 0 |
+| sum 1k `u64` | 94.6 µs | 13.7 µs | 0 | 0 |
+| sum 100k `u64` | 119 µs | 19.9 µs | 0 | 0 |
+| `join` of two 50k sums | 104 µs | 26.3 µs | 0 | 0 |
+| batch of 64 tasks | 153 µs | 20.9 µs | 64 | 0 |
 
 The VM's speed drifts by 10–15% between runs, so treat differences under
 about 10% as noise. Tiny loops are still fastest sequentially (summing 1k
-integers takes about 120 ns on one core). Full tables, two-core results
+integers takes about 85 ns on one core). Full tables, two-core results
 and notes are in [`BENCHMARKS.md`](BENCHMARKS.md). Reproduce with:
 
 ```sh
@@ -71,13 +80,29 @@ or add it to `Cargo.toml`:
 
 ```toml
 [dependencies]
-looma = "0.1"
+looma = "0.2"
 ```
 
 Optional features: `stats` (live per-thread counters) and `affinity` (pin
-worker threads to cores). Requires Rust 1.85 or newer.
+worker threads to cores, or to cores you choose). Requires Rust 1.100 or
+newer.
 
 ## Quick start
+
+With parallel iterators (coming from rayon? read
+[MIGRATION.md](MIGRATION.md)):
+
+```rust
+use looma::prelude::*;
+
+let data: Vec<u64> = (0..1_000_000).collect();
+
+let sum: u64 = data.par_iter().map(|x| x * 2).sum();
+let evens: Vec<u64> = data.par_iter().copied().filter(|x| x % 2 == 0).collect();
+let first = data.par_iter().position_first(|&x| x > 900_000);
+```
+
+Or with index ranges and slices directly:
 
 ```rust
 let data: Vec<u64> = (0..1_000_000).collect();
@@ -111,11 +136,66 @@ let (a, b) = looma::join(|| 1 + 1, || "two");
 | `run_all(&mut [F])` | run a batch of tasks with one wake-up |
 | `broadcast(f)` | run `f` once on every thread |
 | `with_max_threads(n, f)` | cap the threads used by every call made inside `f` |
+| `for_each_range_cancellable(range, &token, f)` | like `for_each_range`, stops early once `token` is cancelled |
+| `prelude::*` | parallel iterators: `par_iter`, `par_iter_mut`, `into_par_iter`, `par_chunks`, `par_chunks_mut` |
 
-Every free function uses a lazily created global pool. The same methods
-exist on `ThreadPool`, which you configure with `ThreadPool::builder()`
-(thread count, spin budget, stack size, and core pinning with the
-`affinity` feature).
+Every free function and iterator uses the current pool: the one whose
+`ThreadPool::install` closure you are in, or a lazily created global pool.
+The same methods exist on `ThreadPool`, which you configure with
+`ThreadPool::builder()` (thread count, spin budget, stack size, and core
+pinning with the `affinity` feature).
+
+### Parallel iterators
+
+| | |
+|---|---|
+| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays and integer ranges; `par_chunks(n)`, `par_chunks_mut(n)` |
+| Adapters | `map`, `filter`, `filter_map`, `copied`, `cloned`, `enumerate`, `zip`, `with_cancel` |
+| Consumers | `for_each`, `reduce`, `sum`, `product`, `count`, `min`, `max`, `min_by_key`, `max_by_key`, `collect`, `collect_into_vec` |
+| Early exit | `find_any`, `find_first`, `any`, `all`, `position_any`, `position_first` |
+
+Each thread runs its share of the chain as an ordinary sequential
+iterator, so the compiler inlines and vectorizes it like a hand-written
+loop. No consumer allocates except `collect`, which has to build the
+result: once when the length is known, plus one buffer per thread after a
+`filter`. `collect_into_vec` reuses a vector you already have.
+
+### Early exit and cancellation
+
+Searches stop every thread shortly after one of them finds a match:
+
+```rust
+use looma::prelude::*;
+
+let hit = data.par_iter().find_any(|x| x.is_match());       // any match
+let first = data.par_iter().position_first(|x| x.is_match()); // lowest index
+```
+
+For anything else, share a `CancelToken`. It is one atomic flag, checked
+between blocks of items:
+
+```rust
+use looma::{CancelToken, prelude::*};
+
+let token = CancelToken::new();
+let finished = looma::for_each_range_cancellable(0..jobs.len(), &token, |piece| {
+    for job in &jobs[piece] {
+        if job.run().is_err() {
+            token.cancel();
+        }
+    }
+});
+```
+
+### Choosing cores
+
+With the `affinity` feature, `pin_to_cores` confines a pool to the cores
+you list, for example to leave the others to an I/O runtime:
+
+```rust
+let pool = looma::ThreadPool::builder().pin_to_cores([4, 5, 6, 7]).build()?;
+pool.install(|| heavy_computation());
+```
 
 ### Nested parallelism
 
@@ -183,7 +263,13 @@ src/
 │   ├── reduce.rs     map_reduce / fold_reduce and deterministic variants
 │   ├── join.rs       join
 │   ├── batch.rs      run_all
-│   └── broadcast.rs  broadcast
+│   ├── broadcast.rs  broadcast
+│   └── cancel.rs     CancelToken, for_each_range_cancellable
+├── iter/             parallel iterators
+│   ├── mod.rs        traits, consumers, early-exit search
+│   ├── sources.rs    slices, Vec, ranges, chunks
+│   ├── adapters.rs   map, filter, zip, enumerate, with_cancel, ...
+│   └── collect.rs    collect into Vec
 ├── pool/             the runtime
 │   ├── mod.rs        ThreadPool, the split/fold dispatch core, nested splitting
 │   ├── builder.rs    ThreadPoolBuilder, BuildError, core pinning
@@ -191,7 +277,7 @@ src/
 │   ├── job.rs        type-erased stack job reference
 │   ├── stack_job.rs  stealable stack job for nested calls
 │   ├── stealing.rs   per-thread deques, help loop, nested join
-│   ├── context.rs    current participant, thread budgets
+│   ├── context.rs    current participant, current pool, thread budgets
 │   └── global.rs     global pool
 ├── sched/            scheduling policy
 │   ├── mod.rs        static partition + steal loop
@@ -208,9 +294,10 @@ src/
 
 ## Limitations
 
-* **No parallel iterators.** The API is index ranges and slices with
-  closures, not rayon's `par_iter()` adapter chains. Porting iterator-heavy
-  code takes some rewriting.
+* **A focused iterator set.** The common sources, adapters and consumers
+  are there, but not all of rayon's: no `flat_map`, `fold`, `chain`,
+  `par_bridge`, `try_*` or `par_sort`. [MIGRATION.md](MIGRATION.md) lists
+  what to write instead.
 * **Compute only.** looma is for CPU-bound work. It has no async support
   and closures should not block on I/O: a blocked thread holds up the
   whole parallel call.
@@ -223,7 +310,10 @@ src/
   combined in whatever order threads finish. The deterministic variants
   only need associativity.
 * **Large memory-bound loops and recursive `join` are on par with rayon**,
-  not faster. The wins are in dispatch cost, CPU use and nested loops.
+  not faster. Once a loop is limited by memory bandwidth, the scheduler
+  has nothing left to save: cache-sized chunking was measured for 0.2.0
+  and made no consistent difference, so it was not added. The wins are in
+  dispatch cost, CPU use, nested loops and early exit.
 * **Tiny loops are still fastest sequentially.** Keep a sequential path
   for inputs that take well under a microsecond.
 * **Deep recursion is bounded.** More than 1,024 pending nested joins on
@@ -233,29 +323,35 @@ src/
 
 looma handles CPU-bound, data-parallel work. kinetio handles I/O. They
 solve different problems and are meant to be used together: do the I/O in
-kinetio and hand the heavy computation to looma.
+kinetio and hand the heavy computation to looma. To keep the two off each
+other's cores, give looma its own with `pin_to_cores` (`affinity`
+feature).
 
 ## Verification
 
 * `cargo test`: unit and integration tests, including panic propagation,
   nested calls and concurrent submitters.
-* `tests/zero_alloc.rs`: a counting global allocator asserts that 2,200
-  parallel calls across every API (nested joins, nested loops,
-  deterministic reductions and thread budgets included) make **zero** heap
+* `tests/zero_alloc.rs`: a counting global allocator asserts that 6,200
+  parallel calls across every API (parallel iterators, early exits,
+  cancellation, nested joins, nested loops, deterministic reductions and
+  thread budgets included) make **zero** heap
   allocations.
 * `tests/nested_loops.rs`: loops and reductions inside other parallel
   calls, including thread spread, budgets and panics.
-* `tests/features.rs`: deterministic reductions, budgets and stats, alone
-  and combined.
+* `tests/par_iter.rs`: parallel iterators against their sequential
+  equivalents, early exit, cancellation, pool selection, and that owned
+  items are dropped exactly once on every path.
+* `tests/features.rs`: deterministic reductions, budgets, stats and core
+  selection, alone and combined.
 * `cargo +nightly miri test --all-features --lib --test correctness --test
-  panics --test nested_join --test nested_loops --test features`: checks the unsafe code (stack
+  panics --test nested_join --test nested_loops --test features --test par_iter`: checks the unsafe code (stack
   jobs, stolen jobs, disjoint sub-slices, `UnsafeCell` protocols).
 * `RUSTFLAGS="--cfg loom" cargo test --release --lib loom`: exhaustively
   model-checks the lock-free steal range and the job deque.
 * `cargo clippy --all-targets --all-features` with `clippy::pedantic` and
   `undocumented_unsafe_blocks` enabled in `Cargo.toml`.
 
-Minimum supported Rust version: 1.85 (edition 2024).
+Minimum supported Rust version: 1.100 (edition 2024).
 
 ## Releasing
 

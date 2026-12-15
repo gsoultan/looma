@@ -56,7 +56,7 @@ fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64
     use looma::prelude::*;
 
     pool.install(|| {
-        black_box(data.par_iter().sum::<u64>());
+        black_box(data.par_iter().map(|x| x & 0xff).sum::<u64>());
         black_box(
             data.par_iter()
                 .copied()

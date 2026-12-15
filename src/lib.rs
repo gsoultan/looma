@@ -3,14 +3,30 @@
 
 //! # looma
 //!
-//! A data-parallel runtime built for throughput: parallel loops,
+//! A data-parallel runtime built for throughput: parallel iterators, loops,
 //! reductions and `join` with no heap allocation per call, low dispatch
 //! latency, and idle threads that go to sleep instead of burning CPU.
 //!
 //! ## Quick start
 //!
-//! Every operation is a free function that runs on a lazily created global
-//! pool, sized to the number of available cores:
+//! Parallel iterators use the same names as rayon's (see [`iter`]):
+//!
+//! ```
+//! use looma::prelude::*;
+//!
+//! let data: Vec<u64> = (0..1_000_000).collect();
+//! let sum: u64 = data.par_iter().map(|x| x * 2).sum();
+//! assert_eq!(sum, 999_999_000_000);
+//!
+//! let evens: Vec<u64> = data.par_iter().copied().filter(|x| x % 2 == 0).collect();
+//! assert_eq!(evens.len(), 500_000);
+//!
+//! assert_eq!(data.par_iter().position_first(|&x| x > 900_000), Some(900_001));
+//! ```
+//!
+//! Underneath are free functions over index ranges and slices. Everything
+//! runs on a lazily created global pool, sized to the number of available
+//! cores, unless you pick another one:
 //!
 //! ```
 //! let data: Vec<u64> = (0..1_000_000).collect();
@@ -53,12 +69,17 @@
 //! ```
 //!
 //! For a dedicated pool, build a [`ThreadPool`]; it has the same
-//! operations as methods:
+//! operations as methods, and [`ThreadPool::install`] makes it the pool
+//! that iterators and free functions use:
 //!
 //! ```
 //! let pool = looma::ThreadPool::builder().num_threads(2).build()?;
 //! let max = pool.map_reduce(0..1000, || 0usize, |i| i % 37, |a, b| a.max(b));
 //! assert_eq!(max, 36);
+//!
+//! use looma::prelude::*;
+//! let sum: u32 = pool.install(|| (0..100u32).into_par_iter().sum());
+//! assert_eq!(sum, 4950);
 //! # Ok::<(), looma::BuildError>(())
 //! ```
 //!
@@ -75,6 +96,9 @@
 //! | A batch of unrelated tasks | [`run_all`] |
 //! | Once on every thread | [`broadcast`] |
 //! | Cap the threads a region may use | [`with_max_threads`] |
+//! | Iterator chains (`map`, `filter`, `sum`, `collect`, ...) | [`prelude`] |
+//! | Stop at the first match | `find_any`, `find_first`, `any`, `all`, `position_first` on [`iter::ParallelIterator`] |
+//! | Stop on demand | [`CancelToken`] with [`for_each_range_cancellable`] or `with_cancel` |
 //!
 //! Reductions require `reduce` to be associative and commutative (the
 //! deterministic variants only need associativity), and `identity()` to be
@@ -86,7 +110,8 @@
 //!   `ThreadPool::total_stats` and `ThreadPool::reset_stats`. Off by
 //!   default; without it the counters compile to nothing.
 //! * `affinity`: `ThreadPoolBuilder::pin_threads` pins each worker to a
-//!   core.
+//!   core, and `ThreadPoolBuilder::pin_to_cores` confines the pool to the
+//!   cores you choose.
 //!
 //! ## How it works
 //!

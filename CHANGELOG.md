@@ -4,6 +4,37 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- Parallel iterators under the names rayon uses, through
+  `looma::prelude`: `par_iter`, `par_iter_mut` and `into_par_iter` on
+  slices, `Vec`, arrays and integer ranges, plus `par_chunks` and
+  `par_chunks_mut`. Adapters: `map`, `filter`, `filter_map`, `copied`,
+  `cloned`, `enumerate`, `zip`. Consumers: `for_each`, `reduce`, `sum`,
+  `product`, `count`, `min`, `max`, `min_by_key`, `max_by_key`, `collect`
+  and `collect_into_vec`. No consumer allocates except `collect`.
+- Early exit: `find_any`, `find_first`, `any`, `all`, `position_any` and
+  `position_first` stop every thread once the answer is known.
+- Cooperative cancellation: `CancelToken`, the `with_cancel` iterator
+  adapter and `for_each_range_cancellable`.
+- `ThreadPool::install` makes a pool the current one for free functions
+  and iterators called inside it. Calls made inside a parallel closure
+  now use the pool that is running them instead of the global pool.
+- `ThreadPoolBuilder::pin_to_cores` (`affinity` feature) confines a pool
+  to chosen cores.
+- `MIGRATION.md`, a guide for moving from rayon.
+
+### Changed
+
+- The minimum supported Rust version is now 1.100 (was 1.85).
+
+### Notes
+
+- Cache-sized chunking for large memory-bound loops was measured and not
+  adopted: no chunk size gave a consistent gain over the existing one.
+
 ## [0.1.0] - 2026-12-15
 
 First release.
@@ -30,4 +61,5 @@ First release.
 - No heap allocation per parallel call, checked by a counting-allocator
   test; unsafe code checked with Miri, lock-free structures with loom.
 
+[0.2.0]: https://github.com/gsoultan/looma/releases/tag/v0.2.0
 [0.1.0]: https://github.com/gsoultan/looma/releases/tag/v0.1.0
