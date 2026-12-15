@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.2.0] - 2026-12-15
 
+No dependencies: looma now builds from the standard library alone.
+
 ### Added
 
 - Parallel iterators under the names rayon uses, through
@@ -25,22 +27,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ThreadPoolBuilder::pin_to_cores` (`affinity` feature) confines a pool
   to chosen cores.
 - `MIGRATION.md`, a guide for moving from rayon.
+- CI fails if a dependency is added, checks that the crate builds for
+  FreeBSD, Android, iOS, 32-bit Linux and ARM Linux, and runs Miri on
+  Windows as well as Linux.
 
 ### Changed
 
 - The minimum supported Rust version is now 1.100 (was 1.85).
-
-### Notes
-
-- Cache-sized chunking for large memory-bound loops was measured and not
-  adopted: no chunk size gave a consistent gain over the existing one.
-
-## [0.1.1] - 2026-12-15
-
-No dependencies: looma now builds from the standard library alone.
-
-### Changed
-
 - The sleep and wake-up calls are declared in the crate itself instead of
   coming from `atomic-wait`: the `futex` system call on Linux and Android,
   `WaitOnAddress` / `WakeByAddress*` on Windows, and `__ulock_wait` /
@@ -53,11 +46,10 @@ No dependencies: looma now builds from the standard library alone.
 - `loom` is a development dependency only, so it no longer appears in the
   crate's dependency list.
 
-### Added
+### Notes
 
-- CI fails if a dependency is added, checks that the crate builds for
-  FreeBSD, Android, iOS, 32-bit Linux and ARM Linux, and runs Miri on
-  Windows as well as Linux.
+- Cache-sized chunking for large memory-bound loops was measured and not
+  adopted: no chunk size gave a consistent gain over the existing one.
 
 ## [0.1.0] - 2026-12-15
 
@@ -86,5 +78,4 @@ First release.
   test; unsafe code checked with Miri, lock-free structures with loom.
 
 [0.2.0]: https://github.com/gsoultan/looma/releases/tag/v0.2.0
-[0.1.1]: https://github.com/gsoultan/looma/releases/tag/v0.1.1
 [0.1.0]: https://github.com/gsoultan/looma/releases/tag/v0.1.0
