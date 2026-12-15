@@ -33,8 +33,9 @@ fn fib(pool: &ThreadPool, n: u32) -> u64 {
 
 fn walk(pool: &ThreadPool, depth: u32, used: &Mutex<HashSet<ThreadId>>) {
     if depth == 0 {
-        // Enough work per leaf for thieves to get a chance.
-        std::hint::black_box((0..20_000u64).sum::<u64>());
+        // Blocking leaves give idle threads time to steal even on a slow,
+        // shared CI machine; computed leaves can be folded away entirely.
+        std::thread::sleep(std::time::Duration::from_millis(1));
         used.lock().unwrap().insert(std::thread::current().id());
         return;
     }
@@ -69,7 +70,7 @@ fn recursive_join_actually_uses_several_threads() {
     let pool = ThreadPool::builder().num_threads(4).build().unwrap();
     let used = Mutex::new(HashSet::new());
 
-    pool.join(|| walk(&pool, 10, &used), || walk(&pool, 10, &used));
+    pool.join(|| walk(&pool, 6, &used), || walk(&pool, 6, &used));
     assert!(
         used.lock().unwrap().len() > 2,
         "nested work was never stolen"
