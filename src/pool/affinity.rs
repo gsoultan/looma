@@ -47,6 +47,23 @@ impl Cores {
         cores
     }
 
+    /// Exactly the listed CPUs (duplicates count once, ids past the last
+    /// supported CPU are ignored).
+    pub(super) fn from_list(cpus: &[usize]) -> Self {
+        let mut cores = Self::none();
+        for &cpu in cpus {
+            if cpu < WORDS * 64 {
+                cores.set[cpu / 64] |= 1 << (cpu % 64);
+            }
+        }
+        cores.count = cores
+            .set
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum();
+        cores
+    }
+
     /// The CPU for worker `index` (wrapping), or `None` when pinning is off.
     pub(super) fn get(&self, index: usize) -> Option<usize> {
         if self.count == 0 {
@@ -217,6 +234,17 @@ mod tests {
         assert_eq!(cores.get(1), Some(3));
         assert_eq!(cores.get(2), Some(WORDS * 64 - 1));
         assert_eq!(cores.get(3), Some(1));
+    }
+
+    #[test]
+    fn from_list_dedupes_sorts_and_ignores_out_of_range() {
+        let cores = Cores::from_list(&[5, 1, 5, 70, WORDS * 64]);
+        assert_eq!(cores.count, 3);
+        assert_eq!(cores.get(0), Some(1));
+        assert_eq!(cores.get(1), Some(5));
+        assert_eq!(cores.get(2), Some(70));
+        assert_eq!(cores.get(3), Some(1));
+        assert_eq!(Cores::from_list(&[]).get(0), None);
     }
 
     #[test]

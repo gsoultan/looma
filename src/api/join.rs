@@ -4,7 +4,7 @@
 use core::cell::UnsafeCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::pool::{ThreadPool, global};
+use crate::pool::{self, ThreadPool};
 
 impl ThreadPool {
     /// Runs `a` and `b` in parallel and returns both results.
@@ -47,7 +47,7 @@ impl ThreadPool {
         }
         let job = JoinJob::new(a, b);
         self.registry()
-            .begin()
+            .begin(self)
             .run(active, &|_| job.run_unclaimed());
         job.into_results()
     }
@@ -118,7 +118,7 @@ where
     }
 }
 
-/// Runs `a` and `b` in parallel on the global pool.
+/// Runs `a` and `b` in parallel on the current pool.
 ///
 /// See [`ThreadPool::join`].
 pub fn join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
@@ -128,5 +128,5 @@ where
     RA: Send,
     RB: Send,
 {
-    global::get().join(a, b)
+    pool::with_current(|pool| pool.join(a, b))
 }

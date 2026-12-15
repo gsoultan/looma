@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-use crate::pool::{ThreadPool, global};
+use crate::pool::{self, ThreadPool};
 
 impl ThreadPool {
     /// Runs every task in `tasks` once, in parallel, with a single wake-up
@@ -24,12 +24,12 @@ impl ThreadPool {
     }
 }
 
-/// Runs every task in `tasks` once, in parallel, on the global pool.
+/// Runs every task in `tasks` once, in parallel, on the current pool.
 ///
 /// See [`ThreadPool::run_all`].
 pub fn run_all<F>(tasks: &mut [F])
 where
     F: FnMut() + Send,
 {
-    global::get().run_all(tasks);
+    pool::with_current(|pool| pool.run_all(tasks));
 }

@@ -11,11 +11,14 @@ use std::cell::Cell;
 use std::num::NonZeroUsize;
 
 use super::registry::Registry;
+use super::{ThreadPool, global};
 
 /// Identifies a participant of a running round.
 #[derive(Clone, Copy)]
 pub(crate) struct Participant {
-    /// Only compared, never dereferenced, so it cannot dangle unsafely.
+    /// Valid whenever user code can observe this participant: a worker's
+    /// registry outlives the worker thread, and a submitter is only marked
+    /// while its call borrows the pool.
     registry: NonNull<Registry>,
     pub(crate) index: usize,
 }
@@ -32,6 +35,54 @@ thread_local! {
     // destructor registration, no allocation.
     static CURRENT: Cell<Option<Participant>> = const { Cell::new(None) };
     static MAX_THREADS: Cell<Option<NonZeroUsize>> = const { Cell::new(None) };
+    /// The pool made current by the innermost `ThreadPool::install` on this
+    /// thread, unless a parallel call was entered since.
+    static INSTALLED: Cell<Option<NonNull<ThreadPool>>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with the pool that free functions and parallel iterators use on
+/// this thread right now: the pool of the innermost enclosing
+/// [`ThreadPool::install`] or parallel closure, otherwise the global pool.
+pub(crate) fn with_current<R>(f: impl FnOnce(&ThreadPool) -> R) -> R {
+    if let Some(pool) = INSTALLED.get() {
+        // SAFETY: `install` keeps the pool borrowed for as long as the
+        // marker is set, and clears it before returning or unwinding.
+        return f(unsafe { pool.as_ref() });
+    }
+    if let Some(participant) = CURRENT.get() {
+        // SAFETY: user code only runs on a marked thread while that thread
+        // takes part in a round (see `Participant::registry`), so the
+        // registry is alive, a round is running, and `f` returns before
+        // that round can end because this thread is one of its participants.
+        return f(unsafe { participant.registry.as_ref().owner() });
+    }
+    f(global::get())
+}
+
+impl ThreadPool {
+    /// Runs `f` with this pool as the current one: free functions such as
+    /// [`for_each_index`](crate::for_each_index) and parallel iterators
+    /// called inside `f` on this thread use this pool instead of the global
+    /// one.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let pool = looma::ThreadPool::builder().num_threads(2).build()?;
+    /// let sum: u64 = pool.install(|| (0..1000u64).into_par_iter().sum());
+    /// assert_eq!(sum, 499_500);
+    /// # Ok::<(), looma::BuildError>(())
+    /// ```
+    pub fn install<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<NonNull<ThreadPool>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                INSTALLED.set(self.0);
+            }
+        }
+        let _restore = Restore(INSTALLED.replace(Some(NonNull::from(self))));
+        f()
+    }
 }
 
 /// The thread budget set by [`with_max_threads`] on this thread, if any.
@@ -96,6 +147,7 @@ pub(crate) fn mark_worker_thread(registry: &Registry, index: usize) {
 #[must_use = "the marker is cleared when the guard is dropped"]
 pub(crate) struct NestedGuard {
     previous: Option<Participant>,
+    installed: Option<NonNull<ThreadPool>>,
 }
 
 impl NestedGuard {
@@ -105,6 +157,8 @@ impl NestedGuard {
                 registry: NonNull::from(registry),
                 index: 0,
             })),
+            // Inside the round, the round's own pool is the current one.
+            installed: INSTALLED.take(),
         }
     }
 }
@@ -112,5 +166,6 @@ impl NestedGuard {
 impl Drop for NestedGuard {
     fn drop(&mut self) {
         CURRENT.set(self.previous);
+        INSTALLED.set(self.installed);
     }
 }
