@@ -1,0 +1,115 @@
+// Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
+// SPDX-License-Identifier: MIT
+
+use std::sync::atomic::{AtomicU32, Ordering, fence};
+
+use super::{CachePadded, SpinPolicy, futex};
+
+/// A broadcast "something new happened" signal for the worker threads.
+///
+/// The producer bumps a 32-bit epoch. Waiters remember the last epoch they
+/// handled and wait for it to change: first by spinning, then on a futex.
+/// A `sleepers` count lets the producer skip the wake syscall entirely
+/// whenever every worker is still spinning, which is the common case for
+/// back-to-back parallel loops.
+#[derive(Debug, Default)]
+pub(crate) struct EpochSignal {
+    epoch: CachePadded<AtomicU32>,
+    sleepers: CachePadded<AtomicU32>,
+}
+
+impl EpochSignal {
+    /// Publishes a new epoch and wakes every waiter.
+    ///
+    /// Everything written before this call happens-before the return of a
+    /// [`wait_for_change`](Self::wait_for_change) that observes the new epoch.
+    pub(crate) fn advance(&self) {
+        // SeqCst on both sides forms a Dekker-style handshake with the
+        // waiter: either it sees the new epoch before sleeping, or we see
+        // its `sleepers` increment and wake it.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if self.sleepers.load(Ordering::SeqCst) != 0 {
+            futex::wake_all(&self.epoch);
+        }
+    }
+
+    /// Wakes sleepers registered through [`wait_unless`](Self::wait_unless),
+    /// if there are any. Costs one fence and one load when nobody sleeps.
+    ///
+    /// Call it after making the state that `wait_unless` checks visible.
+    pub(crate) fn notify_sleepers(&self) {
+        // Pairs with the fence in `wait_unless`: either the sleeper sees our
+        // state change, or we see its registration and bump the epoch.
+        fence(Ordering::SeqCst);
+        if self.sleepers.load(Ordering::SeqCst) != 0 {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            futex::wake_all(&self.epoch);
+        }
+    }
+
+    /// Sleeps until [`notify_sleepers`](Self::notify_sleepers) is called,
+    /// unless `ready()` already holds. May return spuriously.
+    pub(crate) fn wait_unless(&self, ready: impl FnOnce() -> bool) {
+        self.sleepers.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let seen = self.epoch.load(Ordering::SeqCst);
+        if !ready() {
+            futex::wait(&self.epoch, seen);
+        }
+        self.sleepers.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Blocks until the epoch differs from `seen`, and returns the new epoch.
+    pub(crate) fn wait_for_change(&self, seen: u32, spin: SpinPolicy) -> u32 {
+        let changed = || self.epoch.load(Ordering::Acquire) != seen;
+        if spin.spin_until(changed) {
+            return self.epoch.load(Ordering::Acquire);
+        }
+        loop {
+            self.sleepers.fetch_add(1, Ordering::SeqCst);
+            if self.epoch.load(Ordering::SeqCst) == seen {
+                // Returns at once if the epoch moved after the check above;
+                // the kernel compares the value atomically with going to sleep.
+                futex::wait(&self.epoch, seen);
+            }
+            self.sleepers.fetch_sub(1, Ordering::Relaxed);
+            let now = self.epoch.load(Ordering::Acquire);
+            if now != seen {
+                return now;
+            }
+            // Spurious wake-up: go back to sleep.
+        }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use super::{EpochSignal, SpinPolicy};
+
+    const NO_SPIN: SpinPolicy = SpinPolicy {
+        spin: std::time::Duration::ZERO,
+        yields: 0,
+    };
+
+    #[test]
+    fn wakes_a_parked_waiter() {
+        let signal = Arc::new(EpochSignal::default());
+        let waiter = {
+            let signal = Arc::clone(&signal);
+            thread::spawn(move || signal.wait_for_change(0, NO_SPIN))
+        };
+        thread::sleep(std::time::Duration::from_millis(20));
+        signal.advance();
+        assert_eq!(waiter.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn returns_immediately_when_already_changed() {
+        let signal = EpochSignal::default();
+        signal.advance();
+        assert_eq!(signal.wait_for_change(0, NO_SPIN), 1);
+    }
+}

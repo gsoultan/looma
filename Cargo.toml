@@ -1,0 +1,58 @@
+[package]
+name = "spindle"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Gembit Soultan Shirazi <gembit.soultan@gmail.com>"]
+license = "MIT"
+description = "A zero-allocation data-parallel runtime: static chunking with range stealing and spin-then-park workers."
+repository = "https://github.com/gsoultan/spindle"
+readme = "README.md"
+keywords = ["parallel", "thread-pool", "data-parallelism", "concurrency", "performance"]
+categories = ["concurrency"]
+
+[features]
+default = []
+# Pin worker threads to cores (one worker per core).
+affinity = ["dep:core_affinity"]
+
+[dependencies]
+atomic-wait = "1.1"
+core_affinity = { version = "0.8", optional = true }
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+rayon = "1.12"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[[bench]]
+name = "vs_rayon"
+harness = false
+
+[[test]]
+name = "zero_alloc"
+harness = false
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "deny"
+
+[profile.bench]
+codegen-units = 1
+lto = "thin"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

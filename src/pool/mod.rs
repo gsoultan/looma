@@ -1,0 +1,122 @@
+// Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
+// SPDX-License-Identifier: MIT
+
+//! The thread pool: construction, shutdown and the round-dispatch core.
+
+mod builder;
+mod context;
+pub(crate) mod global;
+mod job;
+mod registry;
+mod stack_job;
+mod stealing;
+
+use core::fmt;
+use core::ops::Range;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+pub use builder::{BuildError, ThreadPoolBuilder};
+use registry::Registry;
+
+use crate::sched;
+
+/// A fixed set of worker threads that run data-parallel loops.
+///
+/// The thread that calls a parallel method takes part in the work as
+/// participant 0, so a pool built with `n` threads spawns `n - 1` workers.
+///
+/// Calls made from inside a parallel closure run sequentially on the
+/// current thread; see the [crate docs](crate#nested-parallelism).
+///
+/// Dropping the pool stops and joins its workers.
+pub struct ThreadPool {
+    registry: Arc<Registry>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ThreadPool {
+    /// Returns a builder for configuring a new pool.
+    pub fn builder() -> ThreadPoolBuilder {
+        ThreadPoolBuilder::new()
+    }
+
+    /// Number of threads that take part in a parallel call, including the
+    /// calling thread.
+    #[must_use]
+    pub fn num_threads(&self) -> usize {
+        self.registry.participants()
+    }
+
+    /// Number of participants a call made right now would use: 1 when
+    /// called from inside a parallel closure, `num_threads()` otherwise.
+    pub(crate) fn parallelism(&self) -> usize {
+        if context::is_nested() {
+            1
+        } else {
+            self.num_threads()
+        }
+    }
+
+    /// The participant index of the current thread if it is running inside
+    /// a round of this pool.
+    pub(crate) fn current_participant(&self) -> Option<usize> {
+        context::current()
+            .filter(|participant| participant.is_in(&self.registry))
+            .map(|participant| participant.index)
+    }
+
+    pub(crate) fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// Core of every loop API: folds `range` in pieces across participants.
+    ///
+    /// Each participant starts from `init()`, folds the pieces it claims with
+    /// `fold`, and hands its final state to `finish`. Every index of `range`
+    /// is passed to `fold` exactly once.
+    pub(crate) fn split<S, I, F, D>(&self, range: Range<usize>, init: &I, fold: &F, finish: &D)
+    where
+        I: Fn() -> S + Sync,
+        F: Fn(S, Range<usize>) -> S + Sync,
+        D: Fn(S) + Sync,
+    {
+        let len = range.len();
+        if len == 0 {
+            return;
+        }
+        if len == 1 || self.parallelism() == 1 {
+            finish(fold(init(), range));
+            return;
+        }
+
+        let session = self.registry.begin();
+        let mut base = range.start;
+        while base < range.end {
+            let round = (range.end - base).min(sched::MAX_ROUND);
+            let slots = session.slots();
+            let grain = sched::partition(slots, round);
+            session.run(&|me| finish(sched::fold(slots, me, base, grain, init(), fold)));
+            base += round;
+        }
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        self.registry.terminate();
+        for worker in self.workers.drain(..) {
+            // Workers catch panics from user code, so a join error would mean
+            // a bug in the runtime; there is nothing useful to do with it here.
+            let _ = worker.join();
+        }
+    }
+}
+
+impl fmt::Debug for ThreadPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadPool")
+            .field("num_threads", &self.num_threads())
+            .finish_non_exhaustive()
+    }
+}
