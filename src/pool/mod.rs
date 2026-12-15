@@ -22,13 +22,18 @@ use registry::Registry;
 
 use crate::sched;
 
+/// How many pieces per thread a nested loop is cut into at most. More
+/// pieces balance uneven work better; fewer cost less bookkeeping.
+const NESTED_LEAVES_PER_THREAD: usize = 8;
+
 /// A fixed set of worker threads that run data-parallel loops.
 ///
 /// The thread that calls a parallel method takes part in the work as
 /// participant 0, so a pool built with `n` threads spawns `n - 1` workers.
 ///
-/// Calls made from inside a parallel closure run sequentially on the
-/// current thread; see the [crate docs](crate#nested-parallelism).
+/// Calls made from inside a parallel closure of the same pool are parallel
+/// too: they share the threads of the enclosing call through work stealing.
+/// See the [crate docs](crate#nested-parallelism).
 ///
 /// Dropping the pool stops and joins its workers.
 pub struct ThreadPool {
@@ -87,6 +92,15 @@ impl ThreadPool {
         if len == 0 {
             return;
         }
+        if len > 1 && context::max_threads() != Some(1) {
+            if let Some(me) = self.current_participant() {
+                // Nested call: the pool is already running a round, so share
+                // its threads through the work-stealing deques instead.
+                let leaf = (len / (self.num_threads() * NESTED_LEAVES_PER_THREAD)).max(1);
+                self.split_nested(me, range, leaf, init, fold, finish);
+                return;
+            }
+        }
         let active = self.parallelism();
         if len == 1 || active == 1 {
             finish(fold(init(), range));
@@ -99,12 +113,78 @@ impl ThreadPool {
             let round = (range.end - base).min(sched::MAX_ROUND);
             let slots = session.slots(active);
             let grain = sched::partition(slots, round);
-            session.run(active, false, &|me| {
+            session.run(active, &|me| {
                 let counters = self.registry.stats().of(me);
                 finish(sched::fold(slots, me, base, grain, counters, init(), fold));
             });
             base += round;
         }
+    }
+}
+
+impl ThreadPool {
+    /// [`split`](Self::split) for a call made by participant `me` from
+    /// inside a round: lazy binary splitting on top of nested `join`.
+    ///
+    /// The range is folded front to back in `leaf`-sized pieces. Before each
+    /// piece, if every job this thread offered earlier has been stolen (a
+    /// sign that other threads are hungry), the rest of the range is cut in
+    /// half and the back half is offered too. When all threads are busy the
+    /// offered half just sits in the deque, so the loop pays for only a
+    /// logarithmic number of joins instead of one per piece.
+    fn split_nested<S, I, F, D>(
+        &self,
+        me: usize,
+        mut range: Range<usize>,
+        leaf: usize,
+        init: &I,
+        fold: &F,
+        finish: &D,
+    ) where
+        I: Fn() -> S + Sync,
+        F: Fn(S, Range<usize>) -> S + Sync,
+        D: Fn(S) + Sync,
+    {
+        let counters = self.registry.stats().of(me);
+        let stealing = self.registry.stealing();
+        let mut state = init();
+        while !range.is_empty() {
+            if range.len() > leaf && !stealing.has_unstolen_jobs(me) {
+                let mid = range.start + range.len() / 2;
+                let back = mid..range.end;
+                // Whichever thread runs `back` looks up its own index.
+                self.join(
+                    || self.split_nested(me, range.start..mid, leaf, init, fold, finish),
+                    || self.split_nested_here(back, leaf, init, fold, finish),
+                );
+                break;
+            }
+            let piece = range.start..range.end.min(range.start + leaf);
+            range.start = piece.end;
+            counters.items(piece.len());
+            state = fold(state, piece);
+        }
+        finish(state);
+    }
+
+    /// [`split_nested`](Self::split_nested) as whichever participant the
+    /// current thread is.
+    fn split_nested_here<S, I, F, D>(
+        &self,
+        range: Range<usize>,
+        leaf: usize,
+        init: &I,
+        fold: &F,
+        finish: &D,
+    ) where
+        I: Fn() -> S + Sync,
+        F: Fn(S, Range<usize>) -> S + Sync,
+        D: Fn(S) + Sync,
+    {
+        let me = self
+            .current_participant()
+            .expect("nested jobs only run on threads of their own pool");
+        self.split_nested(me, range, leaf, init, fold, finish);
     }
 }
 

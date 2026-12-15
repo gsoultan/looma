@@ -62,7 +62,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo miri test --all-features --lib --test correctness --test panics --test nested_join --test features
+      - run: cargo miri test --all-features --lib --test correctness --test panics --test nested_join --test nested_loops --test features
 
   loom:
     runs-on: ubuntu-latest

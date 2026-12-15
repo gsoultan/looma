@@ -44,14 +44,12 @@ impl ThreadPool {
             });
             return;
         }
-        self.registry()
-            .begin()
-            .run(num_participants, false, &|index| {
-                f(BroadcastContext {
-                    index,
-                    num_participants,
-                });
+        self.registry().begin().run(num_participants, &|index| {
+            f(BroadcastContext {
+                index,
+                num_participants,
             });
+        });
     }
 }
 

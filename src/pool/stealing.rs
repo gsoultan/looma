@@ -1,16 +1,17 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-//! Work stealing for nested `join` calls.
+//! Work stealing for nested parallel calls.
 //!
 //! Every participant owns a bounded [`JobDeque`] of pointers to jobs that
 //! live on the stacks of in-progress `join` calls. A participant that has
 //! finished its share of a round keeps stealing from the others until every
-//! participant has finished, so recursive `join` trees spread across all
-//! threads. Nothing here allocates after the pool is built.
+//! participant has finished, so recursive `join` trees, and the nested
+//! loops built on them, spread across all threads. Nothing here allocates
+//! after the pool is built.
 
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::stack_job::{JobHeader, StackJob};
 use crate::sched::{JobDeque, Steal};
@@ -50,10 +51,6 @@ pub(crate) struct Stealing {
     finished: CachePadded<AtomicUsize>,
     /// Participants taking part in the current round: `0..active`.
     active: AtomicUsize,
-    /// Whether the current round has used (or is expected to use) nested
-    /// joins. While it is `false`, finished participants skip the helping
-    /// phase entirely, so plain loops pay almost nothing for stealing.
-    nested: AtomicBool,
     /// Wakes idle participants when work is pushed or the round completes.
     activity: EpochSignal,
 }
@@ -66,7 +63,6 @@ impl Stealing {
                 .collect(),
             finished: CachePadded::new(AtomicUsize::new(0)),
             active: AtomicUsize::new(participants),
-            nested: AtomicBool::new(false),
             activity: EpochSignal::default(),
         }
     }
@@ -78,12 +74,17 @@ impl Stealing {
     }
 
     /// Prepares for a round with participants `0..active`. Must not race
-    /// with `finish_and_help`. `expect_nested` should be `true` when the
-    /// round is itself a `join`, so that idle participants stay to help.
-    pub(crate) fn reset_round(&self, active: usize, expect_nested: bool) {
+    /// with `finish_and_help`.
+    pub(crate) fn reset_round(&self, active: usize) {
         self.finished.store(0, Ordering::Relaxed);
         self.active.store(active, Ordering::Relaxed);
-        self.nested.store(expect_nested, Ordering::Relaxed);
+    }
+
+    /// Whether participant `me` has offered jobs that nobody has taken yet.
+    /// A cheap sign that the other threads are busy, used by nested loops
+    /// to decide whether splitting further is worth it.
+    pub(crate) fn has_unstolen_jobs(&self, me: usize) -> bool {
+        self.deques[me].has_entries()
     }
 
     fn all_finished(&self) -> bool {
@@ -147,15 +148,8 @@ impl Stealing {
     /// has finished, so no stolen job can still be running afterwards.
     pub(crate) fn finish_and_help(&self, me: usize, spin: SpinPolicy, stats: &Stats) {
         self.finished.fetch_add(1, Ordering::SeqCst);
-        // SeqCst orders this load against the store in `join`: a helper can
-        // only exist after that store, hence after this load and after the
-        // increment above, which it re-checks before sleeping. So skipping
-        // the notification below cannot strand a sleeping helper.
-        if !self.nested.load(Ordering::SeqCst) {
-            // No nested jobs exist. A participant that pushes one later just
-            // runs it itself if nobody is left to steal it.
-            return;
-        }
+        // Helpers sleeping on `all_finished` re-check it after this wake-up.
+        // Costs one atomic load when nobody sleeps, the common case.
         self.activity.notify_sleepers();
         loop {
             if self.run_one_stolen(me, stats) {
@@ -193,9 +187,6 @@ impl Stealing {
         if !deque.push(job_b.header()) {
             // Deque full: no parallelism left to gain at this depth.
             return (a(), job_b.run_inline());
-        }
-        if !self.nested.load(Ordering::Relaxed) {
-            self.nested.store(true, Ordering::SeqCst);
         }
         self.activity.notify_sleepers();
 

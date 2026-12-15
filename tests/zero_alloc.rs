@@ -87,6 +87,12 @@ fn main() {
         black_box(looma::with_max_threads(2, || {
             pool.map_reduce(0..10_000, || 0u64, |i| i as u64, |a, b| a + b)
         }));
+        pool.for_each_index(0..8, |_| {
+            black_box(pool.map_reduce(0..2_000, || 0u64, |i| i as u64, |a, b| a + b));
+            pool.for_each_index(0..500, |i| {
+                counter.fetch_add(i as u64, Ordering::Relaxed);
+            });
+        });
         pool.run_all(&mut tasks);
         pool.broadcast(|ctx| {
             black_box(ctx.index());
@@ -106,6 +112,6 @@ fn main() {
         "parallel calls allocated {allocations} times"
     );
     println!(
-        "zero_alloc: ok (0 allocations across 2000 parallel calls, including nested joins, deterministic reductions and thread budgets)"
+        "zero_alloc: ok (0 allocations across 2200 parallel calls, including nested joins, nested loops, deterministic reductions and thread budgets)"
     );
 }

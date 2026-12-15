@@ -165,7 +165,7 @@ fn broadcast_reaches_every_participant() {
 }
 
 #[test]
-fn nested_calls_run_sequentially_and_correctly() {
+fn nested_calls_of_every_kind_are_correct() {
     let pool = ThreadPool::builder().num_threads(4).build().unwrap();
     let total = AtomicUsize::new(0);
     pool.for_each_index(0..8, |outer| {
