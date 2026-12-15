@@ -216,6 +216,18 @@ src/
 
 Minimum supported Rust version: 1.85 (edition 2024).
 
+## Releasing
+
+Bump `version` in `Cargo.toml`, add the release to `CHANGELOG.md`, merge to
+`main`, then push a matching tag:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The `Release` workflow checks that the tag matches `Cargo.toml`, runs the
+full CI suite and publishes to crates.io.
+
 ## License
 
 Copyright (c) 2026 Gembit Soultan Shirazi. Licensed under the [MIT License](LICENSE).
