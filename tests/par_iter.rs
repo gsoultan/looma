@@ -182,7 +182,7 @@ fn collect_preserves_order() {
         assert!(halves.iter().enumerate().all(|(i, s)| *s == i.to_string()));
 
         let none: Vec<usize> = (0..n).into_par_iter().filter(|_| false).collect();
-        assert!(none.is_empty());
+        assert_eq!(none, [] as [usize; 0]);
 
         let mut reused = Vec::with_capacity(n);
         let before = reused.as_ptr();

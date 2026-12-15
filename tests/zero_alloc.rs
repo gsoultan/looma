@@ -50,6 +50,67 @@ fn fib(pool: &looma::ThreadPool, n: u32) -> u64 {
     a + b
 }
 
+/// Parallel iterator pipelines: every consumer except an allocating
+/// `collect`, plus `collect_into_vec` into a vector that already has room.
+fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64>) {
+    use looma::prelude::*;
+
+    pool.install(|| {
+        black_box(data.par_iter().sum::<u64>());
+        black_box(
+            data.par_iter()
+                .copied()
+                .filter(|x| x % 3 == 0)
+                .map(|x| x >> 1)
+                .reduce(|| 0, u64::wrapping_add),
+        );
+        black_box(
+            data.par_iter()
+                .filter_map(|&x| (x % 5 == 0).then_some(x))
+                .count(),
+        );
+        black_box(data.par_iter().max());
+        black_box(data.par_iter().min_by_key(|&&x| x % 1000));
+        data.par_iter_mut()
+            .enumerate()
+            .for_each(|(i, x)| *x ^= i as u64);
+        data.par_chunks_mut(256).for_each(<[u64]>::reverse);
+        black_box(data.par_chunks(512).map(<[u64]>::len).sum::<usize>());
+        black_box((0..100_000u64).into_par_iter().map(|i| i * 2).sum::<u64>());
+        black_box(
+            data.par_iter()
+                .zip(data.par_iter())
+                .map(|(a, b)| a ^ b)
+                .sum::<u64>(),
+        );
+        data.par_iter()
+            .map(|x| x.wrapping_add(1))
+            .collect_into_vec(collected);
+
+        // Early exits, hit and miss.
+        let needle = data[data.len() / 2];
+        black_box(data.par_iter().find_any(|&&x| x == needle));
+        black_box(data.par_iter().find_first(|&&x| x == needle));
+        black_box(data.par_iter().position_first(|&x| x == needle));
+        black_box(data.par_iter().position_any(|&x| x == needle));
+        black_box(data.par_iter().any(|&x| x == needle));
+        black_box(data.par_iter().all(|&x| x != needle));
+
+        let token = looma::CancelToken::new();
+        black_box(
+            data.par_iter()
+                .with_cancel(&token)
+                .map(|&x| {
+                    if x == needle {
+                        token.cancel();
+                    }
+                    x
+                })
+                .count(),
+        );
+    });
+}
+
 fn main() {
     let pool = looma::ThreadPool::builder().num_threads(4).build().unwrap();
     let mut data: Vec<u64> = (0..100_000).collect();
@@ -63,7 +124,19 @@ fn main() {
         })
         .collect();
 
+    let mut collected: Vec<u64> = Vec::with_capacity(data.len());
+    let token = looma::CancelToken::new();
+
     let mut workload = || {
+        iterators(&pool, &mut data, &mut collected);
+        token.reset();
+        black_box(pool.for_each_range_cancellable(0..50_000, &token, |piece| {
+            if piece.contains(&20_000) {
+                token.cancel();
+            }
+        }));
+        black_box(pool.install(looma::current_num_threads));
+
         pool.for_each_index(0..10_000, |i| {
             counter.fetch_add(i as u64, Ordering::Relaxed);
         });
@@ -112,6 +185,6 @@ fn main() {
         "parallel calls allocated {allocations} times"
     );
     println!(
-        "zero_alloc: ok (0 allocations across 2200 parallel calls, including nested joins, nested loops, deterministic reductions and thread budgets)"
+        "zero_alloc: ok (0 allocations across 6200 parallel calls, including parallel iterators, early exits, cancellation, nested joins, nested loops, deterministic reductions and thread budgets)"
     );
 }

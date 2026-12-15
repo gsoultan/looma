@@ -33,6 +33,8 @@ pub struct ThreadPoolBuilder {
     spin: SpinPolicy,
     stack_size: Option<usize>,
     pin_threads: bool,
+    /// Cores the workers are confined to; empty means every core.
+    cores: Vec<usize>,
 }
 
 impl Default for ThreadPoolBuilder {
@@ -52,12 +54,15 @@ impl ThreadPoolBuilder {
             },
             stack_size: None,
             pin_threads: false,
+            cores: Vec::new(),
         }
     }
 
     /// Sets the number of participating threads, including the caller.
     ///
-    /// `0` (the default) means [`std::thread::available_parallelism`].
+    /// `0` (the default) means one thread per core chosen with
+    /// `pin_to_cores` (`affinity` feature) if any, otherwise
+    /// [`std::thread::available_parallelism`].
     pub fn num_threads(mut self, num_threads: usize) -> Self {
         self.num_threads = NonZeroUsize::new(num_threads);
         self
@@ -88,11 +93,42 @@ impl ThreadPoolBuilder {
 
     /// Pins worker `i` to core `i` (wrapping), so workers do not migrate.
     ///
+    /// To choose which cores, use [`pin_to_cores`](Self::pin_to_cores)
+    /// instead.
+    ///
     /// Requires the `affinity` feature; ignored on platforms where pinning
     /// is not supported. The calling thread is never pinned.
     #[cfg(feature = "affinity")]
     pub fn pin_threads(mut self, pin: bool) -> Self {
         self.pin_threads = pin;
+        self
+    }
+
+    /// Confines the pool to the given cores: worker `i` is pinned to
+    /// `cores[i % cores.len()]`, and the default thread count becomes
+    /// `cores.len()`.
+    ///
+    /// Use this to keep the pool off cores reserved for something else,
+    /// such as an I/O runtime or a latency-sensitive thread. Core ids are
+    /// the operating system's logical CPU numbers. An empty list removes
+    /// the restriction.
+    ///
+    /// The calling thread takes part in every parallel call as participant
+    /// 0 and is never pinned, since it belongs to the caller; pin it
+    /// yourself if it must stay on these cores too.
+    ///
+    /// Requires the `affinity` feature; ignored on platforms where pinning
+    /// is not supported.
+    ///
+    /// ```
+    /// // Four threads on cores 4 to 7, leaving cores 0 to 3 alone.
+    /// let pool = looma::ThreadPool::builder().pin_to_cores([4, 5, 6, 7]).build()?;
+    /// assert_eq!(pool.num_threads(), 4);
+    /// # Ok::<(), looma::BuildError>(())
+    /// ```
+    #[cfg(feature = "affinity")]
+    pub fn pin_to_cores(mut self, cores: impl IntoIterator<Item = usize>) -> Self {
+        self.cores = cores.into_iter().collect();
         self
     }
 
@@ -104,10 +140,11 @@ impl ThreadPoolBuilder {
     pub fn build(self) -> Result<ThreadPool, BuildError> {
         let participants = self
             .num_threads
+            .or_else(|| NonZeroUsize::new(self.cores.len()))
             .or_else(|| thread::available_parallelism().ok())
             .map_or(1, NonZeroUsize::get);
         let registry = Arc::new(Registry::new(participants, self.spin));
-        let cores = CoreIds::detect(self.pin_threads);
+        let cores = CoreIds::detect(self.pin_threads, &self.cores);
 
         let mut pool = ThreadPool {
             registry,
@@ -189,9 +226,15 @@ type Core = Option<core_affinity::CoreId>;
 type Core = Option<()>;
 
 impl CoreIds {
+    /// `chosen` wins over `pin_all`, which pins to every available core.
     #[cfg(feature = "affinity")]
-    fn detect(enabled: bool) -> Self {
-        let ids = if enabled {
+    fn detect(pin_all: bool, chosen: &[usize]) -> Self {
+        let ids = if !chosen.is_empty() {
+            chosen
+                .iter()
+                .map(|&id| core_affinity::CoreId { id })
+                .collect()
+        } else if pin_all {
             core_affinity::get_core_ids().unwrap_or_default()
         } else {
             Vec::new()
@@ -200,7 +243,7 @@ impl CoreIds {
     }
 
     #[cfg(not(feature = "affinity"))]
-    fn detect(_enabled: bool) -> Self {
+    fn detect(_pin_all: bool, _chosen: &[usize]) -> Self {
         Self {}
     }
 
