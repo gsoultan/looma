@@ -17,7 +17,7 @@ pub(crate) fn get() -> &'static ThreadPool {
     GLOBAL.get_or_init(|| {
         ThreadPoolBuilder::new()
             .build()
-            .expect("spindle: failed to start the global thread pool")
+            .expect("looma: failed to start the global thread pool")
     })
 }
 

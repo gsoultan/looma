@@ -10,7 +10,7 @@ from a single run, and differences under ~5% are noise.
 
 `cargo bench --bench vs_rayon -- --warm-up-time 1 --measurement-time 3`
 
-| Benchmark | sequential | rayon | spindle | spindle vs rayon |
+| Benchmark | sequential | rayon | looma | looma vs rayon |
 |---|---:|---:|---:|---:|
 | sum 1k `u64` | 117 ns | 31.5 µs | 3.60 µs | **8.8x faster** |
 | sum 100k `u64` | 12.7 µs | 41.5 µs | 7.24 µs | **5.7x faster** |
@@ -29,7 +29,7 @@ Summing `f64` values. `fold_reduce_deterministic` (8192-item chunks) returns
 the same bits for any thread count; rayon's `sum` and plain `fold_reduce` do
 not guarantee that.
 
-| Benchmark | rayon `sum` | spindle `fold_reduce` | spindle deterministic |
+| Benchmark | rayon `sum` | looma `fold_reduce` | looma deterministic |
 |---|---:|---:|---:|
 | sum 100k `f64` | 51.9 µs | 22.5 µs | 25.5 µs |
 | sum 10M `f64` | 2.03 ms | 1.99 ms | 1.93 ms |
@@ -44,7 +44,7 @@ over all threads (`CLOCK_PROCESS_CPUTIME_ID`) and heap allocations (counting
 global allocator) per call. Its wall times are noisier than criterion's;
 use the tables above for timing.
 
-| Workload | rayon CPU / call | spindle CPU / call | rayon allocs / call | spindle allocs / call |
+| Workload | rayon CPU / call | looma CPU / call | rayon allocs / call | looma allocs / call |
 |---|---:|---:|---:|---:|
 | sum 1k `u64` | 91 µs | 13.4 µs | 0 | 0 |
 | sum 100k `u64` | 129 µs | 29.3 µs | 0 | 0 |
@@ -55,14 +55,14 @@ use the tables above for timing.
 | batch of 64 tasks | 148 µs | 35.0 µs | 64 | 0 |
 
 A burst of 100 `sum 1k` calls from a cold pool, plus the idle tail until
-every thread is asleep again: **rayon 8.1 ms CPU, spindle 2.9 ms CPU**.
+every thread is asleep again: **rayon 8.1 ms CPU, looma 2.9 ms CPU**.
 
 ## Two cores
 
 Pinned with `taskset -c 0,1`, both pools at 2 threads
 (`compare` example, so wall times are approximate):
 
-| Workload | rayon | spindle |
+| Workload | rayon | looma |
 |---|---:|---:|
 | sum 1k `u64` | 20.2 µs | 1.3 µs |
 | sum 100k `u64` | 20.7 µs | 11.3 µs |
@@ -74,7 +74,7 @@ Pinned with `taskset -c 0,1`, both pools at 2 threads
 
 ## Reading the results
 
-* **Small and medium loops** are where spindle wins big: dispatch is one
+* **Small and medium loops** are where looma wins big: dispatch is one
   atomic increment, workers are usually still spinning, and nothing is
   split recursively. It also uses 4–7x less CPU per call.
 * **Large memory-bound loops** are a tie: both saturate memory bandwidth.

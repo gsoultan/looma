@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use spindle::ThreadPool;
+use looma::ThreadPool;
 
 /// Shrinks a problem size under Miri, which is orders of magnitude slower.
 fn size(n: usize) -> usize {
@@ -208,26 +208,26 @@ fn many_back_to_back_rounds() {
 
 #[test]
 fn global_pool_free_functions() {
-    assert!(spindle::current_num_threads() >= 1);
-    let sum = spindle::map_reduce(0..100, || 0, |i| i, |a, b| a + b);
+    assert!(looma::current_num_threads() >= 1);
+    let sum = looma::map_reduce(0..100, || 0, |i| i, |a, b| a + b);
     assert_eq!(sum, 4950);
-    let (a, b) = spindle::join(|| 1, || 2);
+    let (a, b) = looma::join(|| 1, || 2);
     assert_eq!(a + b, 3);
     let mut v = vec![1; 10];
-    spindle::for_each_mut(&mut v, |x| *x += 1);
+    looma::for_each_mut(&mut v, |x| *x += 1);
     assert_eq!(v, vec![2; 10]);
 }
 
 #[test]
 fn build_global_after_use_fails() {
-    let _ = spindle::current_num_threads();
+    let _ = looma::current_num_threads();
     let err = ThreadPool::builder()
         .num_threads(2)
         .build_global()
         .unwrap_err();
     assert!(matches!(
         err,
-        spindle::BuildError::GlobalPoolAlreadyInitialized
+        looma::BuildError::GlobalPoolAlreadyInitialized
     ));
 }
 

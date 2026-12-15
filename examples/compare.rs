@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-//! Prints a side-by-side report of spindle vs rayon for each workload:
+//! Prints a side-by-side report of looma vs rayon for each workload:
 //! wall time, CPU time (all threads) and heap allocations per call, plus the
 //! CPU each runtime burns while idle right after a burst of work.
 //!
@@ -113,8 +113,8 @@ fn skewed_work(i: usize) -> u64 {
     x
 }
 
-fn spindle_sum(data: &[u64]) -> u64 {
-    spindle::fold_reduce(
+fn looma_sum(data: &[u64]) -> u64 {
+    looma::fold_reduce(
         0..data.len(),
         || 0,
         |acc, piece| acc + data[piece].iter().sum::<u64>(),
@@ -122,9 +122,9 @@ fn spindle_sum(data: &[u64]) -> u64 {
     )
 }
 
-fn row(name: &str, iterations: u32, mut rayon_fn: impl FnMut(), mut spindle_fn: impl FnMut()) {
+fn row(name: &str, iterations: u32, mut rayon_fn: impl FnMut(), mut looma_fn: impl FnMut()) {
     let r = measure(iterations, &mut rayon_fn);
-    let s = measure(iterations, &mut spindle_fn);
+    let s = measure(iterations, &mut looma_fn);
     let speedup = r.wall.as_secs_f64() / s.wall.as_secs_f64();
     println!(
         "| {name} | {:.2?} | {:.2?} | **{speedup:.2}x** | {:.2?} | {:.2?} | {} | {} |",
@@ -136,7 +136,7 @@ fn row(name: &str, iterations: u32, mut rayon_fn: impl FnMut(), mut spindle_fn: 
 fn batch_row(data: &[u64]) {
     let chunks: Vec<&[u64]> = data.chunks(data.len() / 64).collect();
     let mut out_rayon = [0u64; 64];
-    let mut out_spindle = [0u64; 64];
+    let mut out_looma = [0u64; 64];
     row(
         "batch of 64 tasks",
         5_000,
@@ -148,12 +148,12 @@ fn batch_row(data: &[u64]) {
             });
         },
         || {
-            let mut jobs = out_spindle.iter_mut().zip(&chunks);
+            let mut jobs = out_looma.iter_mut().zip(&chunks);
             let mut tasks: [_; 64] = std::array::from_fn(|_| {
                 let (slot, chunk) = jobs.next().expect("64 chunks");
                 move || *slot = chunk.iter().sum()
             });
-            spindle::run_all(&mut tasks);
+            looma::run_all(&mut tasks);
         },
     );
 }
@@ -161,14 +161,14 @@ fn batch_row(data: &[u64]) {
 fn main() {
     // Start both global pools before measuring anything.
     rayon::join(|| (), || ());
-    spindle::join(|| (), || ());
+    looma::join(|| (), || ());
     println!(
-        "threads: rayon {}, spindle {}\n",
+        "threads: rayon {}, looma {}\n",
         rayon::current_num_threads(),
-        spindle::current_num_threads()
+        looma::current_num_threads()
     );
     println!(
-        "| workload | rayon wall | spindle wall | speedup | rayon CPU | spindle CPU | rayon allocs | spindle allocs |"
+        "| workload | rayon wall | looma wall | speedup | rayon CPU | looma CPU | rayon allocs | looma allocs |"
     );
     println!("|---|---|---|---|---|---|---|---|");
 
@@ -180,7 +180,7 @@ fn main() {
             black_box(small.par_iter().sum::<u64>());
         },
         || {
-            black_box(spindle_sum(&small));
+            black_box(looma_sum(&small));
         },
     );
 
@@ -192,7 +192,7 @@ fn main() {
             black_box(medium.par_iter().sum::<u64>());
         },
         || {
-            black_box(spindle_sum(&medium));
+            black_box(looma_sum(&medium));
         },
     );
 
@@ -204,7 +204,7 @@ fn main() {
             black_box(large.par_iter().sum::<u64>());
         },
         || {
-            black_box(spindle_sum(&large));
+            black_box(looma_sum(&large));
         },
     );
 
@@ -214,7 +214,7 @@ fn main() {
         "map 1M f32 in place",
         1_000,
         || floats.par_iter_mut().for_each(|x| *x = x.mul_add(0.5, 1.0)),
-        || spindle::for_each_mut(&mut floats2, |x| *x = x.mul_add(0.5, 1.0)),
+        || looma::for_each_mut(&mut floats2, |x| *x = x.mul_add(0.5, 1.0)),
     );
 
     row(
@@ -229,7 +229,7 @@ fn main() {
             );
         },
         || {
-            black_box(spindle::map_reduce(
+            black_box(looma::map_reduce(
                 0..20_000,
                 || 0,
                 skewed_work,
@@ -249,7 +249,7 @@ fn main() {
             ));
         },
         || {
-            black_box(spindle::join(
+            black_box(looma::join(
                 || left.iter().sum::<u64>(),
                 || right.iter().sum::<u64>(),
             ));
@@ -261,11 +261,11 @@ fn main() {
     let rayon_burst = burst_cpu(|| {
         black_box(small.par_iter().sum::<u64>());
     });
-    let spindle_burst = burst_cpu(|| {
-        black_box(spindle_sum(&small));
+    let looma_burst = burst_cpu(|| {
+        black_box(looma_sum(&small));
     });
     println!(
         "\nCPU for a burst of 100 x `sum 1k u64` plus the idle tail after it: \
-         rayon {rayon_burst:.2?}, spindle {spindle_burst:.2?}"
+         rayon {rayon_burst:.2?}, looma {looma_burst:.2?}"
     );
 }

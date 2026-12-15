@@ -17,10 +17,10 @@ impl ThreadPool {
     /// every level, without allocating: `b` stays on this stack frame.
     ///
     /// ```
-    /// let pool = spindle::ThreadPool::builder().num_threads(2).build()?;
+    /// let pool = looma::ThreadPool::builder().num_threads(2).build()?;
     /// let (a, b) = pool.join(|| 1 + 1, || "two");
     /// assert_eq!((a, b), (2, "two"));
-    /// # Ok::<(), spindle::BuildError>(())
+    /// # Ok::<(), looma::BuildError>(())
     /// ```
     ///
     /// # Panics

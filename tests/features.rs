@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
-use spindle::{ThreadPool, with_max_threads};
+use looma::{ThreadPool, with_max_threads};
 
 fn pool(threads: usize) -> ThreadPool {
     ThreadPool::builder().num_threads(threads).build().unwrap()
@@ -130,7 +130,7 @@ fn deterministic_edge_cases() {
         4950
     );
     assert_eq!(
-        spindle::map_reduce_deterministic(0..10, 3, || 0, |i| i, |a, b| a + b),
+        looma::map_reduce_deterministic(0..10, 3, || 0, |i| i, |a, b| a + b),
         45
     );
 }
@@ -238,7 +238,7 @@ mod stats {
         assert!(total.rounds >= 1);
 
         pool.reset_stats();
-        assert_eq!(pool.total_stats(), spindle::WorkerStats::default());
+        assert_eq!(pool.total_stats(), looma::WorkerStats::default());
 
         let used = Mutex::new(HashSet::new());
         tree(&pool, if cfg!(miri) { 3 } else { 6 }, &used);

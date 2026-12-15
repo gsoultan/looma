@@ -6,7 +6,7 @@
 
 use std::panic::{self, AssertUnwindSafe};
 
-use spindle::ThreadPool;
+use looma::ThreadPool;
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
     payload

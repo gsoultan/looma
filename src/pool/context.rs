@@ -41,7 +41,7 @@ pub(crate) fn max_threads() -> Option<usize> {
     MAX_THREADS.get().map(NonZeroUsize::get)
 }
 
-/// Runs `f` with every spindle call it makes on this thread limited to at
+/// Runs `f` with every looma call it makes on this thread limited to at
 /// most `max_threads` threads (including the calling thread).
 ///
 /// This caps how many cores a call may occupy without building a separate
@@ -50,12 +50,12 @@ pub(crate) fn max_threads() -> Option<usize> {
 /// budget of the call that started the parallel work.
 ///
 /// ```
-/// let pool = spindle::ThreadPool::builder().num_threads(4).build()?;
-/// let sum = spindle::with_max_threads(2, || {
+/// let pool = looma::ThreadPool::builder().num_threads(4).build()?;
+/// let sum = looma::with_max_threads(2, || {
 ///     pool.map_reduce(0..1000, || 0u64, |i| i as u64, |a, b| a + b)
 /// });
 /// assert_eq!(sum, 499_500);
-/// # Ok::<(), spindle::BuildError>(())
+/// # Ok::<(), looma::BuildError>(())
 /// ```
 pub fn with_max_threads<R>(max_threads: usize, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<NonZeroUsize>);

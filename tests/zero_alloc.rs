@@ -42,7 +42,7 @@ fn allocations_during(f: impl FnOnce()) -> usize {
     ALLOCATIONS.load(Ordering::SeqCst) - before
 }
 
-fn fib(pool: &spindle::ThreadPool, n: u32) -> u64 {
+fn fib(pool: &looma::ThreadPool, n: u32) -> u64 {
     if n < 2 {
         return u64::from(n);
     }
@@ -51,10 +51,7 @@ fn fib(pool: &spindle::ThreadPool, n: u32) -> u64 {
 }
 
 fn main() {
-    let pool = spindle::ThreadPool::builder()
-        .num_threads(4)
-        .build()
-        .unwrap();
+    let pool = looma::ThreadPool::builder().num_threads(4).build().unwrap();
     let mut data: Vec<u64> = (0..100_000).collect();
     let counter = AtomicU64::new(0);
     let mut tasks: Vec<_> = (0..64u64)
@@ -87,7 +84,7 @@ fn main() {
             |i| i as u64,
             |a, b| a + b,
         ));
-        black_box(spindle::with_max_threads(2, || {
+        black_box(looma::with_max_threads(2, || {
             pool.map_reduce(0..10_000, || 0u64, |i| i as u64, |a, b| a + b)
         }));
         pool.run_all(&mut tasks);

@@ -18,10 +18,10 @@ impl ThreadPool {
     /// Returns `identity()` for an empty range.
     ///
     /// ```
-    /// let pool = spindle::ThreadPool::builder().num_threads(2).build()?;
+    /// let pool = looma::ThreadPool::builder().num_threads(2).build()?;
     /// let sum_of_squares = pool.map_reduce(0..1000, || 0u64, |i| (i * i) as u64, |a, b| a + b);
     /// assert_eq!(sum_of_squares, 332_833_500);
-    /// # Ok::<(), spindle::BuildError>(())
+    /// # Ok::<(), looma::BuildError>(())
     /// ```
     pub fn map_reduce<T, Id, M, R>(&self, range: Range<usize>, identity: Id, map: M, reduce: R) -> T
     where
@@ -47,7 +47,7 @@ impl ThreadPool {
     ///
     /// ```
     /// let data: Vec<f32> = (0..10_000).map(|i| i as f32).collect();
-    /// let pool = spindle::ThreadPool::builder().num_threads(2).build()?;
+    /// let pool = looma::ThreadPool::builder().num_threads(2).build()?;
     /// let max = pool.fold_reduce(
     ///     0..data.len(),
     ///     || f32::MIN,
@@ -55,7 +55,7 @@ impl ThreadPool {
     ///     f32::max,
     /// );
     /// assert_eq!(max, 9999.0);
-    /// # Ok::<(), spindle::BuildError>(())
+    /// # Ok::<(), looma::BuildError>(())
     /// ```
     pub fn fold_reduce<T, Id, F, R>(
         &self,
@@ -100,14 +100,14 @@ impl ThreadPool {
     /// cheap items); `0` is treated as `1`.
     ///
     /// ```
-    /// let pool = spindle::ThreadPool::builder().num_threads(4).build()?;
+    /// let pool = looma::ThreadPool::builder().num_threads(4).build()?;
     /// let values: Vec<f32> = (0..100_000).map(|i| 1.0 / (i as f32 + 1.0)).collect();
-    /// let sum = |pool: &spindle::ThreadPool| {
+    /// let sum = |pool: &looma::ThreadPool| {
     ///     pool.map_reduce_deterministic(0..values.len(), 4096, || 0.0f32, |i| values[i], |a, b| a + b)
     /// };
-    /// let one = spindle::ThreadPool::builder().num_threads(1).build()?;
+    /// let one = looma::ThreadPool::builder().num_threads(1).build()?;
     /// assert_eq!(sum(&pool).to_bits(), sum(&one).to_bits());
-    /// # Ok::<(), spindle::BuildError>(())
+    /// # Ok::<(), looma::BuildError>(())
     /// ```
     pub fn map_reduce_deterministic<T, Id, M, R>(
         &self,

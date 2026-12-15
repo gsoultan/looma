@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
-use spindle::ThreadPool;
+use looma::ThreadPool;
 
 fn scaled(n: u32, miri: u32) -> u32 {
     if cfg!(miri) { miri } else { n }
