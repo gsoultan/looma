@@ -1,8 +1,8 @@
 [package]
 name = "looma"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 authors = ["Gembit Soultan Shirazi <gembit.soultan@gmail.com>"]
 license = "MIT"
 description = "A zero-allocation data-parallel runtime: parallel loops, reductions and join with range stealing, nested work stealing and spin-then-park workers."
@@ -19,6 +19,7 @@ include = [
     "/README.md",
     "/BENCHMARKS.md",
     "/CHANGELOG.md",
+    "/MIGRATION.md",
     "/LICENSE",
 ]
 

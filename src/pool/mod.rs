@@ -7,6 +7,7 @@
 mod affinity;
 mod builder;
 mod context;
+pub(crate) use context::with_current;
 pub use context::with_max_threads;
 pub(crate) mod global;
 mod job;
@@ -94,14 +95,15 @@ impl ThreadPool {
         if len == 0 {
             return;
         }
-        if len > 1 && context::max_threads() != Some(1) {
-            if let Some(me) = self.current_participant() {
-                // Nested call: the pool is already running a round, so share
-                // its threads through the work-stealing deques instead.
-                let leaf = (len / (self.num_threads() * NESTED_LEAVES_PER_THREAD)).max(1);
-                self.split_nested(me, range, leaf, init, fold, finish);
-                return;
-            }
+        if len > 1
+            && context::max_threads() != Some(1)
+            && let Some(me) = self.current_participant()
+        {
+            // Nested call: the pool is already running a round, so share
+            // its threads through the work-stealing deques instead.
+            let leaf = (len / (self.num_threads() * NESTED_LEAVES_PER_THREAD)).max(1);
+            self.split_nested(me, range, leaf, init, fold, finish);
+            return;
         }
         let active = self.parallelism();
         if len == 1 || active == 1 {
@@ -109,7 +111,7 @@ impl ThreadPool {
             return;
         }
 
-        let session = self.registry.begin();
+        let session = self.registry.begin(self);
         let mut base = range.start;
         while base < range.end {
             // A no-op on 32-bit targets, where `MAX_ROUND == usize::MAX`.
