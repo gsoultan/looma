@@ -31,14 +31,47 @@ let (a, b) = spindle::join(|| 1 + 1, || "two");
 | `for_each_subslice_mut(&mut [T], f)` | `f(offset, &mut [T])` on disjoint sub-slices |
 | `map_reduce(range, identity, map, reduce)` | map each index, combine |
 | `fold_reduce(range, identity, fold, reduce)` | fold contiguous pieces, combine |
-| `join(a, b)` | run two closures in parallel |
+| `map_reduce_deterministic(range, chunk_len, ..)` / `fold_reduce_deterministic(..)` | same, with bit-identical results for any thread count |
+| `join(a, b)` | run two closures in parallel; nested calls use work stealing |
 | `run_all(&mut [F])` | run a batch of tasks with one wake-up |
 | `broadcast(f)` | run `f` once on every thread |
+| `with_max_threads(n, f)` | cap the threads used by every call made inside `f` |
 
 Every free function uses a lazily created global pool. The same methods
 exist on `ThreadPool`, which you configure with `ThreadPool::builder()`
 (thread count, spin budget, stack size, and core pinning with the
 `affinity` feature).
+
+### Deterministic reductions
+
+Parallel float sums normally depend on how work happened to be split.
+`map_reduce_deterministic` and `fold_reduce_deterministic` cut the range
+into fixed chunks and combine them in a fixed binary tree, so the result is
+bit-for-bit identical across runs, thread counts and thread budgets. Load
+is balanced by stealing whole subtrees, which never changes the tree.
+
+```rust
+let total = spindle::map_reduce_deterministic(
+    0..values.len(), 4096, || 0.0f64, |i| values[i], |a, b| a + b,
+);
+```
+
+### Per-call thread budgets
+
+`with_max_threads` limits a region of code to part of the pool, with no
+second pool and no extra threads. Threads outside the budget skip the round.
+
+```rust
+// Leave two cores free for the audio thread.
+spindle::with_max_threads(2, || spindle::for_each_mut(&mut frame, shade));
+```
+
+### Live stats
+
+With the `stats` feature, each thread keeps cache-padded counters (items
+processed, rounds, range steals, job steals, idle time) updated with relaxed
+atomics. Read them at any time with `pool.worker_stats(i)` and
+`pool.total_stats()`. Without the feature the hooks compile to nothing.
 
 ## Design
 
@@ -54,9 +87,10 @@ exist on `ThreadPool`, which you configure with `ThreadPool::builder()`
 ```
 src/
 ├── lib.rs            crate docs and public re-exports
+├── stats.rs          live counters (`stats` feature)
 ├── api/              public operations, one module per family
 │   ├── for_each.rs   for_each_index / for_each_range / for_each(_mut) / for_each_subslice_mut
-│   ├── reduce.rs     map_reduce / fold_reduce
+│   ├── reduce.rs     map_reduce / fold_reduce and deterministic variants
 │   ├── join.rs       join
 │   ├── batch.rs      run_all
 │   └── broadcast.rs  broadcast
@@ -67,7 +101,7 @@ src/
 │   ├── job.rs        type-erased stack job reference
 │   ├── stack_job.rs  stealable stack job for nested join
 │   ├── stealing.rs   per-thread deques, help loop, nested join
-│   ├── context.rs    nested-call detection
+│   ├── context.rs    current participant, thread budgets
 │   └── global.rs     global pool
 ├── sched/            scheduling policy
 │   ├── mod.rs        static partition + steal loop
@@ -110,12 +144,16 @@ cargo run --release --example compare  # wall time, CPU time and allocations
 
 * `cargo test`: unit and integration tests, including panic propagation,
   nested calls and concurrent submitters.
-* `tests/zero_alloc.rs`: a counting global allocator asserts that 1,400
-  parallel calls across every API make **zero** heap allocations.
-* `cargo +nightly miri test --lib --test correctness --test panics`: checks
-  the unsafe code (stack jobs, disjoint sub-slices, `UnsafeCell` protocol).
+* `tests/zero_alloc.rs`: a counting global allocator asserts that 2,000
+  parallel calls across every API (nested joins, deterministic reductions
+  and thread budgets included) make **zero** heap allocations.
+* `tests/features.rs`: deterministic reductions, budgets and stats, alone
+  and combined.
+* `cargo +nightly miri test --all-features --lib --test correctness --test
+  panics --test nested_join --test features`: checks the unsafe code (stack
+  jobs, stolen jobs, disjoint sub-slices, `UnsafeCell` protocols).
 * `RUSTFLAGS="--cfg loom" cargo test --release --lib loom`: exhaustively
-  model-checks the lock-free steal range.
+  model-checks the lock-free steal range and the job deque.
 * `cargo clippy --all-targets --all-features` with `clippy::pedantic` and
   `undocumented_unsafe_blocks` enabled in `Cargo.toml`.
 

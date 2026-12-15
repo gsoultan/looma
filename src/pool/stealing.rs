@@ -10,10 +10,11 @@
 //! threads. Nothing here allocates after the pool is built.
 
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::stack_job::{JobHeader, StackJob};
 use crate::sched::{JobDeque, Steal};
+use crate::stats::{IdleTimer, Stats};
 use crate::sync::{CachePadded, EpochSignal, SpinPolicy};
 
 /// Deque capacity per participant. Each pending entry is one level of
@@ -47,6 +48,12 @@ pub(crate) struct Stealing {
     deques: Box<[CachePadded<JobDeque<JobHeader>>]>,
     /// Participants that finished their share of the current round.
     finished: CachePadded<AtomicUsize>,
+    /// Participants taking part in the current round: `0..active`.
+    active: AtomicUsize,
+    /// Whether the current round has used (or is expected to use) nested
+    /// joins. While it is `false`, finished participants skip the helping
+    /// phase entirely, so plain loops pay almost nothing for stealing.
+    nested: AtomicBool,
     /// Wakes idle participants when work is pushed or the round completes.
     activity: EpochSignal,
 }
@@ -58,17 +65,25 @@ impl Stealing {
                 .map(|_| CachePadded::new(JobDeque::with_capacity(DEQUE_CAPACITY)))
                 .collect(),
             finished: CachePadded::new(AtomicUsize::new(0)),
+            active: AtomicUsize::new(participants),
+            nested: AtomicBool::new(false),
             activity: EpochSignal::default(),
         }
     }
 
+    /// Participants taking part in the current round.
     fn participants(&self) -> usize {
-        self.deques.len()
+        // Relaxed: set before the round is published by the epoch signal.
+        self.active.load(Ordering::Relaxed)
     }
 
-    /// Prepares for a new round. Must not race with `finish_and_help`.
-    pub(crate) fn reset_round(&self) {
+    /// Prepares for a round with participants `0..active`. Must not race
+    /// with `finish_and_help`. `expect_nested` should be `true` when the
+    /// round is itself a `join`, so that idle participants stay to help.
+    pub(crate) fn reset_round(&self, active: usize, expect_nested: bool) {
         self.finished.store(0, Ordering::Relaxed);
+        self.active.store(active, Ordering::Relaxed);
+        self.nested.store(expect_nested, Ordering::Relaxed);
     }
 
     fn all_finished(&self) -> bool {
@@ -110,9 +125,10 @@ impl Stealing {
     }
 
     /// Steals and runs one job. Returns `false` if there was none.
-    fn run_one_stolen(&self, me: usize) -> bool {
+    fn run_one_stolen(&self, me: usize, stats: &Stats) -> bool {
         match self.steal(me) {
             Some(job) => {
+                stats.of(me).job_steal();
                 // SAFETY: a deque entry points to a live, unexecuted
                 // `StackJob` whose owner is blocked in `join` until the job
                 // is done or popped back, and the successful steal makes us
@@ -129,25 +145,43 @@ impl Stealing {
     /// Called by each participant once its share of the round is done.
     /// Helps run other participants' nested jobs until every participant
     /// has finished, so no stolen job can still be running afterwards.
-    pub(crate) fn finish_and_help(&self, me: usize, spin: SpinPolicy) {
+    pub(crate) fn finish_and_help(&self, me: usize, spin: SpinPolicy, stats: &Stats) {
         self.finished.fetch_add(1, Ordering::SeqCst);
+        // SeqCst orders this load against the store in `join`: a helper can
+        // only exist after that store, hence after this load and after the
+        // increment above, which it re-checks before sleeping. So skipping
+        // the notification below cannot strand a sleeping helper.
+        if !self.nested.load(Ordering::SeqCst) {
+            // No nested jobs exist. A participant that pushes one later just
+            // runs it itself if nobody is left to steal it.
+            return;
+        }
         self.activity.notify_sleepers();
         loop {
-            if self.run_one_stolen(me) {
+            if self.run_one_stolen(me, stats) {
                 continue;
             }
             if self.all_finished() {
                 return;
             }
+            let idle = IdleTimer::start();
             let ready = || self.all_finished() || self.work_available(me);
             if !spin.spin_until(ready) {
                 self.activity.wait_unless(ready);
             }
+            stats.of(me).idle(idle);
         }
     }
 
     /// Runs `a` and `b` as participant `me`, offering `b` to idle threads.
-    pub(crate) fn join<A, B, RA, RB>(&self, me: usize, spin: SpinPolicy, a: A, b: B) -> (RA, RB)
+    pub(crate) fn join<A, B, RA, RB>(
+        &self,
+        me: usize,
+        spin: SpinPolicy,
+        stats: &Stats,
+        a: A,
+        b: B,
+    ) -> (RA, RB)
     where
         A: FnOnce() -> RA + Send,
         B: FnOnce() -> RB + Send,
@@ -159,6 +193,9 @@ impl Stealing {
         if !deque.push(job_b.header()) {
             // Deque full: no parallelism left to gain at this depth.
             return (a(), job_b.run_inline());
+        }
+        if !self.nested.load(Ordering::Relaxed) {
+            self.nested.store(true, Ordering::SeqCst);
         }
         self.activity.notify_sleepers();
 
@@ -179,7 +216,7 @@ impl Stealing {
             None => true,
         };
         if job_b_stolen {
-            self.wait_until_done(me, &job_b, spin);
+            self.wait_until_done(me, &job_b, spin, stats);
         }
 
         let result_a = match result_a {
@@ -196,20 +233,27 @@ impl Stealing {
     }
 
     /// Runs other jobs until the thief of `job` has finished it.
-    fn wait_until_done<F, R>(&self, me: usize, job: &StackJob<F, R>, spin: SpinPolicy)
-    where
+    fn wait_until_done<F, R>(
+        &self,
+        me: usize,
+        job: &StackJob<F, R>,
+        spin: SpinPolicy,
+        stats: &Stats,
+    ) where
         F: FnOnce() -> R + Send,
         R: Send,
     {
         while !job.is_done() {
-            if self.run_one_stolen(me) {
+            if self.run_one_stolen(me, stats) {
                 continue;
             }
+            let idle = IdleTimer::start();
             let ready = || job.is_done() || self.work_available(me);
             if !spin.spin_until(ready) {
                 // The thief notifies after finishing any stolen job.
                 self.activity.wait_unless(ready);
             }
+            stats.of(me).idle(idle);
         }
     }
 }

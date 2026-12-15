@@ -20,6 +20,7 @@ mod steal_range;
 
 use core::ops::Range;
 
+use crate::stats::Counters;
 use crate::sync::CachePadded;
 pub(crate) use deque::{JobDeque, Steal};
 pub(crate) use steal_range::StealRange;
@@ -72,18 +73,23 @@ pub(crate) fn fold<S>(
     me: usize,
     base: usize,
     grain: u32,
+    counters: &Counters,
     mut acc: S,
     body: impl Fn(S, Range<usize>) -> S,
 ) -> S {
     let own = &slots[me];
     loop {
         while let Some(range) = own.claim_front(grain) {
+            counters.items(range.len());
             acc = body(acc, base + range.start as usize..base + range.end as usize);
         }
         match steal(slots, me) {
             // Only the owner ever stores into its own slot, and it is empty
             // now, so a plain store cannot lose a concurrent thief's update.
-            Some(stolen) => own.set(stolen),
+            Some(stolen) => {
+                counters.range_steal();
+                own.set(stolen);
+            }
             None => return acc,
         }
     }
@@ -124,12 +130,20 @@ mod tests {
     fn single_participant_visits_everything_once() {
         let slots = slots(4);
         let grain = partition(&slots, 1000);
-        let seen = fold(&slots, 2, 0, grain, vec![0u8; 1000], |mut seen, range| {
-            for i in range {
-                seen[i] += 1;
-            }
-            seen
-        });
+        let seen = fold(
+            &slots,
+            2,
+            0,
+            grain,
+            &Counters::default(),
+            vec![0u8; 1000],
+            |mut seen, range| {
+                for i in range {
+                    seen[i] += 1;
+                }
+                seen
+            },
+        );
         assert!(seen.iter().all(|&count| count == 1));
     }
 
@@ -137,9 +151,15 @@ mod tests {
     fn applies_base_offset() {
         let slots = slots(1);
         let grain = partition(&slots, 10);
-        let total = fold(&slots, 0, 100, grain, 0, |acc, range| {
-            acc + range.sum::<usize>()
-        });
+        let total = fold(
+            &slots,
+            0,
+            100,
+            grain,
+            &Counters::default(),
+            0,
+            |acc, range| acc + range.sum::<usize>(),
+        );
         assert_eq!(total, (100..110).sum::<usize>());
     }
 }

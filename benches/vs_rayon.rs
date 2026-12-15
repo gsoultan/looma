@@ -72,6 +72,48 @@ fn sum(c: &mut Criterion) {
     group.finish();
 }
 
+fn deterministic_sum(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sum_f64_deterministic");
+    for len in [100_000usize, 10_000_000] {
+        #[allow(clippy::cast_precision_loss)]
+        let data: Vec<f64> = (0..len).map(|i| (i as f64).sqrt()).collect();
+        group.throughput(Throughput::Elements(len as u64));
+        group.bench_with_input(BenchmarkId::new("rayon_sum", len), &data, |b, data| {
+            b.iter(|| black_box(data.par_iter().sum::<f64>()));
+        });
+        group.bench_with_input(
+            BenchmarkId::new("spindle_fold_reduce", len),
+            &data,
+            |b, data| {
+                b.iter(|| {
+                    black_box(spindle::fold_reduce(
+                        0..data.len(),
+                        || 0.0,
+                        |acc, piece| acc + data[piece].iter().sum::<f64>(),
+                        |a, b| a + b,
+                    ))
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("spindle_deterministic", len),
+            &data,
+            |b, data| {
+                b.iter(|| {
+                    black_box(spindle::fold_reduce_deterministic(
+                        0..data.len(),
+                        8192,
+                        || 0.0,
+                        |acc, piece| acc + data[piece].iter().sum::<f64>(),
+                        |a, b| a + b,
+                    ))
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
 fn map_in_place(c: &mut Criterion) {
     let mut group = c.benchmark_group("map_f32_in_place");
     for len in [1_000usize, 1_000_000] {
@@ -175,5 +217,13 @@ fn join(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, sum, map_in_place, skewed, batch, join);
+criterion_group!(
+    benches,
+    sum,
+    deterministic_sum,
+    map_in_place,
+    skewed,
+    batch,
+    join
+);
 criterion_main!(benches);
