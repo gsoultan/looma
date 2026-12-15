@@ -65,26 +65,30 @@ src/
 │   ├── builder.rs    ThreadPoolBuilder, BuildError, core pinning
 │   ├── registry.rs   shared state, worker loop, submission sessions
 │   ├── job.rs        type-erased stack job reference
+│   ├── stack_job.rs  stealable stack job for nested join
+│   ├── stealing.rs   per-thread deques, help loop, nested join
 │   ├── context.rs    nested-call detection
 │   └── global.rs     global pool
 ├── sched/            scheduling policy
 │   ├── mod.rs        static partition + steal loop
+│   ├── deque.rs      bounded Chase-Lev deque (loom-checked)
 │   └── steal_range.rs  packed lock-free range (loom-checked)
 └── sync/             primitives
     ├── cache_padded.rs
     ├── signal.rs     epoch broadcast (spin, then futex)
     ├── latch.rs      completion latch
+    ├── merge_slot.rs allocation-free result combining
     ├── spin.rs       spin/yield policy
     └── futex.rs      OS wait-on-address wrapper
 ```
 
 ### Trade-offs
 
-* **Nested calls run sequentially.** A parallel call made inside a parallel
-  closure runs on the current thread. The outer call already uses every
-  thread, so flat data-parallel code loses nothing, and the runtime needs
-  only one non-recursive lock. Recursive divide-and-conquer with `join` is
-  only parallel at the top level, so rayon is the better tool for that.
+* **Nested `join` uses work stealing; other nested calls run sequentially.**
+  A `join` inside a parallel closure pushes its second half onto a bounded,
+  preallocated per-thread deque that idle threads steal from, so recursive
+  divide-and-conquer scales. A nested loop or reduction runs on the current
+  thread, since the outer call already uses every thread.
 * **One round at a time per pool.** Calls from different external threads
   queue on a lock rather than interleave.
 * **`reduce` must be associative and commutative.** Pieces are combined in

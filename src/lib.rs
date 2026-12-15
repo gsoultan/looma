@@ -36,12 +36,15 @@
 //!
 //! ## Nested parallelism
 //!
-//! A parallel call made from inside a parallel closure runs sequentially on
-//! the current thread. The outer call already occupies every thread, so this
-//! costs little for data-parallel code and keeps the runtime simple and
-//! deadlock-free. Deeply recursive divide-and-conquer with [`join`] is
-//! therefore only parallel at the top level; use a work-stealing runtime
-//! such as `rayon` for that style.
+//! [`join`] called from inside a parallel closure pushes its second closure
+//! onto the current thread's bounded work-stealing deque, and idle threads
+//! steal it, so recursive divide-and-conquer is parallel at every level.
+//! The job stays on the caller's stack: nested joins do not allocate.
+//!
+//! Other parallel calls made from inside a parallel closure (loops,
+//! reductions, broadcasts) run sequentially on the current thread. The
+//! outer call already occupies every thread, and this keeps the runtime
+//! simple and deadlock-free.
 //!
 //! ## Panics
 //!

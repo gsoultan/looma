@@ -19,7 +19,8 @@ so treat differences under ~5% as noise.
 | skewed work, 20k items | | 801 µs | 774 µs | 1.03x |
 | batch of 64 tasks | | 76.7 µs (`scope`) | 27.0 µs (`run_all`) | **2.8x faster** |
 | `join` of two 1M sums | | 467 µs | 367 µs | **1.27x faster** |
-| recursive `join`, fib(30) | | **740 µs** | 1.90 ms | **2.6x slower** |
+| recursive `join`, fib(30), cutoff 20 | | 732 µs | **692 µs** | 1.06x faster |
+| recursive `join`, fib(30), cutoff 10 | | 788 µs | **751 µs** | 1.05x faster |
 
 ## CPU time and allocations
 
@@ -52,9 +53,9 @@ every thread is asleep again: **rayon 15.0 ms CPU, spindle 1.5 ms CPU**.
 * **Allocations:** rayon's `par_iter` and `join` don't allocate either;
   the difference shows up in task batches, where each `scope.spawn` boxes
   its closure.
-* **Recursive `join` loses.** Nested calls in spindle run sequentially, so
-  fib(30) only gets top-level parallelism. That is the intended trade-off;
-  use rayon for recursive divide-and-conquer.
+* **Recursive `join`** now edges out rayon by about 5%: nested joins use
+  bounded per-thread Chase-Lev deques of stack jobs with randomized victim
+  selection, and stay allocation-free.
 * **Tiny loops are still faster sequentially.** Summing 1k integers takes
   157 ns on one core. No runtime can beat that, so keep a sequential path for
   very small inputs.
