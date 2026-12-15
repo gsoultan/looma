@@ -4,9 +4,10 @@
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use super::ThreadPool;
 use super::context::{self, NestedGuard};
 use super::job::JobRef;
 use super::stealing::Stealing;
@@ -31,6 +32,11 @@ pub(crate) struct Registry {
     /// participants, for per-call thread budgets). Published like `job`.
     active: AtomicUsize,
     terminate: AtomicBool,
+    /// The pool handle whose call is running the current round, so that
+    /// nested calls can find their pool. Written by the submitter under the
+    /// `submit` lock; only meaningful while a round is running, when that
+    /// handle is borrowed by the call and therefore cannot move or drop.
+    owner: AtomicPtr<ThreadPool>,
     /// First panic raised by a worker in the current round.
     panic: Mutex<Option<PanicPayload>>,
     /// Serializes rounds submitted from different external threads.
@@ -66,6 +72,7 @@ impl Registry {
             job: UnsafeCell::new(None),
             active: AtomicUsize::new(participants),
             terminate: AtomicBool::new(false),
+            owner: AtomicPtr::new(core::ptr::null_mut()),
             panic: Mutex::new(None),
             submit: Mutex::new(()),
             slots: (0..participants)
@@ -82,13 +89,35 @@ impl Registry {
         self.slots.len()
     }
 
-    /// Starts a submission. Rounds from other threads wait until the
-    /// returned session is dropped.
-    pub(crate) fn begin(&self) -> Session<'_> {
+    /// Starts a submission made through `pool`, which must be a handle to
+    /// this registry. Rounds from other threads wait until the returned
+    /// session is dropped.
+    pub(crate) fn begin<'r>(&'r self, pool: &'r ThreadPool) -> Session<'r> {
+        debug_assert!(core::ptr::eq(pool.registry(), self));
+        let guard = lock(&self.submit);
+        // Release: read by participants of the rounds this session runs,
+        // which start after the epoch is advanced.
+        self.owner
+            .store(core::ptr::from_ref(pool).cast_mut(), Ordering::Release);
         Session {
             registry: self,
-            _guard: lock(&self.submit),
+            _guard: guard,
         }
+    }
+
+    /// The pool handle that started the round this thread is taking part in.
+    ///
+    /// # Safety
+    ///
+    /// Must be called from user code running inside a round of this
+    /// registry, and the reference must not outlive that round.
+    pub(crate) unsafe fn owner(&self) -> &ThreadPool {
+        let owner = self.owner.load(Ordering::Acquire);
+        debug_assert!(!owner.is_null());
+        // SAFETY: `begin` stored a pointer to the handle borrowed by the
+        // call that runs the current round. That borrow lasts until the
+        // round is over, and per the caller's contract so does this use.
+        unsafe { &*owner }
     }
 
     pub(crate) fn stats(&self) -> &Stats {

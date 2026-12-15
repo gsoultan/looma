@@ -1,0 +1,338 @@
+// Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
+// SPDX-License-Identifier: MIT
+
+//! Adapters: parallel iterators that wrap another one.
+//!
+//! Each adapter forwards `piece` to its base and applies the matching
+//! sequential adapter from `core::iter`, so a whole chain compiles down to
+//! one ordinary loop per piece.
+
+use core::ops::Range;
+
+use super::{IndexedParallelIterator, ParallelIterator};
+use crate::CancelToken;
+
+/// Items yielded between two checks of the token by [`WithCancel`].
+const CANCEL_CHECK_INTERVAL: u32 = 64;
+
+/// See [`ParallelIterator::map`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct Map<I, F> {
+    base: I,
+    f: F,
+}
+
+impl<I, F> Map<I, F> {
+    pub(super) fn new(base: I, f: F) -> Self {
+        Self { base, f }
+    }
+}
+
+impl<I, F, R> ParallelIterator for Map<I, F>
+where
+    I: ParallelIterator,
+    F: Fn(I::Item) -> R + Sync,
+{
+    type Item = R;
+    const EXACT: bool = I::EXACT;
+
+    fn base_len(&self) -> usize {
+        self.base.base_len()
+    }
+
+    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = R> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(range) }.map(&self.f)
+    }
+}
+
+impl<I, F, R> IndexedParallelIterator for Map<I, F>
+where
+    I: IndexedParallelIterator,
+    F: Fn(I::Item) -> R + Sync,
+{
+    fn truncate(&mut self, len: usize) {
+        self.base.truncate(len);
+    }
+}
+
+/// See [`ParallelIterator::filter`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct Filter<I, P> {
+    base: I,
+    predicate: P,
+}
+
+impl<I, P> Filter<I, P> {
+    pub(super) fn new(base: I, predicate: P) -> Self {
+        Self { base, predicate }
+    }
+}
+
+impl<I, P> ParallelIterator for Filter<I, P>
+where
+    I: ParallelIterator,
+    P: Fn(&I::Item) -> bool + Sync,
+{
+    type Item = I::Item;
+
+    fn base_len(&self) -> usize {
+        self.base.base_len()
+    }
+
+    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(range) }.filter(&self.predicate)
+    }
+}
+
+/// See [`ParallelIterator::filter_map`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct FilterMap<I, F> {
+    base: I,
+    f: F,
+}
+
+impl<I, F> FilterMap<I, F> {
+    pub(super) fn new(base: I, f: F) -> Self {
+        Self { base, f }
+    }
+}
+
+impl<I, F, R> ParallelIterator for FilterMap<I, F>
+where
+    I: ParallelIterator,
+    F: Fn(I::Item) -> Option<R> + Sync,
+{
+    type Item = R;
+
+    fn base_len(&self) -> usize {
+        self.base.base_len()
+    }
+
+    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = R> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(range) }.filter_map(&self.f)
+    }
+}
+
+/// See [`ParallelIterator::copied`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct Copied<I> {
+    base: I,
+}
+
+impl<I> Copied<I> {
+    pub(super) fn new(base: I) -> Self {
+        Self { base }
+    }
+}
+
+impl<'a, I, T> ParallelIterator for Copied<I>
+where
+    I: ParallelIterator<Item = &'a T>,
+    T: Copy + 'a,
+{
+    type Item = T;
+    const EXACT: bool = I::EXACT;
+
+    fn base_len(&self) -> usize {
+        self.base.base_len()
+    }
+
+    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = T> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(range) }.copied()
+    }
+}
+
+impl<'a, I, T> IndexedParallelIterator for Copied<I>
+where
+    I: IndexedParallelIterator<Item = &'a T>,
+    T: Copy + 'a,
+{
+    fn truncate(&mut self, len: usize) {
+        self.base.truncate(len);
+    }
+}
+
+/// See [`ParallelIterator::cloned`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct Cloned<I> {
+    base: I,
+}
+
+impl<I> Cloned<I> {
+    pub(super) fn new(base: I) -> Self {
+        Self { base }
+    }
+}
+
+impl<'a, I, T> ParallelIterator for Cloned<I>
+where
+    I: ParallelIterator<Item = &'a T>,
+    T: Clone + 'a,
+{
+    type Item = T;
+    const EXACT: bool = I::EXACT;
+
+    fn base_len(&self) -> usize {
+        self.base.base_len()
+    }
+
+    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = T> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(range) }.cloned()
+    }
+}
+
+impl<'a, I, T> IndexedParallelIterator for Cloned<I>
+where
+    I: IndexedParallelIterator<Item = &'a T>,
+    T: Clone + 'a,
+{
+    fn truncate(&mut self, len: usize) {
+        self.base.truncate(len);
+    }
+}
+
+/// See [`IndexedParallelIterator::enumerate`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct Enumerate<I> {
+    base: I,
+}
+
+impl<I> Enumerate<I> {
+    pub(super) fn new(base: I) -> Self {
+        Self { base }
+    }
+}
+
+impl<I: IndexedParallelIterator> ParallelIterator for Enumerate<I> {
+    type Item = (usize, I::Item);
+    const EXACT: bool = I::EXACT;
+
+    fn base_len(&self) -> usize {
+        self.base.base_len()
+    }
+
+    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = (usize, I::Item)> {
+        // An indexed iterator yields one item per base index, in order, so
+        // the base indices are the item indices.
+        // SAFETY: forwarded from our caller.
+        range.clone().zip(unsafe { self.base.piece(range) })
+    }
+}
+
+impl<I: IndexedParallelIterator> IndexedParallelIterator for Enumerate<I> {
+    fn truncate(&mut self, len: usize) {
+        self.base.truncate(len);
+    }
+}
+
+/// See [`IndexedParallelIterator::zip`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct Zip<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<A: IndexedParallelIterator, B: IndexedParallelIterator> Zip<A, B> {
+    pub(super) fn new(mut a: A, mut b: B) -> Self {
+        // Cut both sides to the common length now, so that the surplus
+        // items of an owning source are dropped rather than never visited.
+        let len = a.base_len().min(b.base_len());
+        a.truncate(len);
+        b.truncate(len);
+        Self { a, b }
+    }
+}
+
+impl<A: IndexedParallelIterator, B: IndexedParallelIterator> ParallelIterator for Zip<A, B> {
+    type Item = (A::Item, B::Item);
+    const EXACT: bool = A::EXACT && B::EXACT;
+
+    fn base_len(&self) -> usize {
+        self.a.base_len().min(self.b.base_len())
+    }
+
+    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = (A::Item, B::Item)> {
+        // SAFETY: forwarded from our caller; `range` is within both sides
+        // because `base_len` is the smaller of the two.
+        unsafe { self.a.piece(range.clone()).zip(self.b.piece(range)) }
+    }
+}
+
+impl<A: IndexedParallelIterator, B: IndexedParallelIterator> IndexedParallelIterator for Zip<A, B> {
+    fn truncate(&mut self, len: usize) {
+        self.a.truncate(len);
+        self.b.truncate(len);
+    }
+}
+
+/// See [`ParallelIterator::with_cancel`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct WithCancel<'t, I> {
+    base: I,
+    token: &'t CancelToken,
+}
+
+impl<'t, I> WithCancel<'t, I> {
+    pub(super) fn new(base: I, token: &'t CancelToken) -> Self {
+        Self { base, token }
+    }
+}
+
+impl<I: ParallelIterator> ParallelIterator for WithCancel<'_, I> {
+    type Item = I::Item;
+
+    fn base_len(&self) -> usize {
+        self.base.base_len()
+    }
+
+    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        UntilCancelled {
+            // SAFETY: forwarded from our caller.
+            inner: unsafe { self.base.piece(range) },
+            token: self.token,
+            until_check: 0,
+        }
+    }
+}
+
+/// Yields from `inner` until the token is cancelled, checking the token
+/// before the first item and then every [`CANCEL_CHECK_INTERVAL`] items.
+/// Dropping `inner` early drops whatever it had left.
+struct UntilCancelled<'t, I> {
+    inner: I,
+    token: &'t CancelToken,
+    until_check: u32,
+}
+
+impl<I: Iterator> Iterator for UntilCancelled<'_, I> {
+    type Item = I::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<I::Item> {
+        if self.until_check == 0 {
+            if self.token.is_cancelled() {
+                return None;
+            }
+            self.until_check = CANCEL_CHECK_INTERVAL;
+        }
+        self.until_check -= 1;
+        self.inner.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.inner.size_hint().1)
+    }
+}

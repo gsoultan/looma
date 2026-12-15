@@ -266,3 +266,61 @@ mod stats {
         assert_eq!(pool.total_stats().items, size(10_000) as u64);
     }
 }
+
+#[cfg(all(feature = "affinity", target_os = "linux", not(miri)))]
+mod affinity {
+    use looma::ThreadPool;
+    use std::sync::Mutex;
+
+    /// The cores the calling thread may run on, as the kernel reports them.
+    fn allowed_cores() -> String {
+        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    #[test]
+    fn pin_to_cores_confines_workers_and_sets_the_default_size() {
+        let pool = ThreadPool::builder().pin_to_cores([0, 1]).build().unwrap();
+        assert_eq!(pool.num_threads(), 2);
+
+        // More threads than cores wrap around the list.
+        let pool = ThreadPool::builder()
+            .num_threads(4)
+            .pin_to_cores([1])
+            .build()
+            .unwrap();
+        assert_eq!(pool.num_threads(), 4);
+        let seen = Mutex::new(Vec::new());
+        pool.broadcast(|ctx| {
+            // Participant 0 is the caller, which is never pinned.
+            if ctx.index() != 0 {
+                seen.lock().unwrap().push(allowed_cores());
+            }
+        });
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|cores| cores == "1"), "{seen:?}");
+    }
+
+    #[test]
+    fn an_empty_core_list_leaves_workers_unpinned() {
+        let unpinned = allowed_cores();
+        let pool = ThreadPool::builder()
+            .num_threads(2)
+            .pin_to_cores([])
+            .build()
+            .unwrap();
+        let seen = Mutex::new(Vec::new());
+        pool.broadcast(|ctx| {
+            if ctx.index() != 0 {
+                seen.lock().unwrap().push(allowed_cores());
+            }
+        });
+        assert_eq!(seen.into_inner().unwrap(), [unpinned]);
+    }
+}

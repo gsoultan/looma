@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-use crate::pool::{ThreadPool, global};
+use crate::pool::{self, ThreadPool};
 use crate::sync::MergeSlot;
 use core::ops::Range;
 
@@ -195,7 +195,7 @@ where
     }
 }
 
-/// Maps and reduces `range` on the global pool.
+/// Maps and reduces `range` on the current pool.
 ///
 /// See [`ThreadPool::map_reduce`].
 pub fn map_reduce<T, Id, M, R>(range: Range<usize>, identity: Id, map: M, reduce: R) -> T
@@ -205,10 +205,10 @@ where
     M: Fn(usize) -> T + Sync,
     R: Fn(T, T) -> T + Sync,
 {
-    global::get().map_reduce(range, identity, map, reduce)
+    pool::with_current(|pool| pool.map_reduce(range, identity, map, reduce))
 }
 
-/// Folds sub-ranges of `range` and reduces the results on the global pool.
+/// Folds sub-ranges of `range` and reduces the results on the current pool.
 ///
 /// See [`ThreadPool::fold_reduce`].
 pub fn fold_reduce<T, Id, F, R>(range: Range<usize>, identity: Id, fold: F, reduce: R) -> T
@@ -218,10 +218,10 @@ where
     F: Fn(T, Range<usize>) -> T + Sync,
     R: Fn(T, T) -> T + Sync,
 {
-    global::get().fold_reduce(range, identity, fold, reduce)
+    pool::with_current(|pool| pool.fold_reduce(range, identity, fold, reduce))
 }
 
-/// Deterministic [`map_reduce`] on the global pool.
+/// Deterministic [`map_reduce`] on the current pool.
 ///
 /// See [`ThreadPool::map_reduce_deterministic`].
 pub fn map_reduce_deterministic<T, Id, M, R>(
@@ -237,10 +237,12 @@ where
     M: Fn(usize) -> T + Sync,
     R: Fn(T, T) -> T + Sync,
 {
-    global::get().map_reduce_deterministic(range, chunk_len, identity, map, reduce)
+    pool::with_current(|pool| {
+        pool.map_reduce_deterministic(range, chunk_len, identity, map, reduce)
+    })
 }
 
-/// Deterministic [`fold_reduce`] on the global pool.
+/// Deterministic [`fold_reduce`] on the current pool.
 ///
 /// See [`ThreadPool::fold_reduce_deterministic`].
 pub fn fold_reduce_deterministic<T, Id, F, R>(
@@ -256,5 +258,7 @@ where
     F: Fn(T, Range<usize>) -> T + Sync,
     R: Fn(T, T) -> T + Sync,
 {
-    global::get().fold_reduce_deterministic(range, chunk_len, identity, fold, reduce)
+    pool::with_current(|pool| {
+        pool.fold_reduce_deterministic(range, chunk_len, identity, fold, reduce)
+    })
 }

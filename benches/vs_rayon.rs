@@ -271,6 +271,104 @@ fn nested(c: &mut Criterion) {
     group.finish();
 }
 
+/// The looma side of the iterator benchmarks, in its own module so that
+/// its prelude does not clash with rayon's.
+mod looma_iter {
+    use looma::prelude::*;
+
+    pub(super) fn sum(data: &[u64]) -> u64 {
+        data.par_iter().sum()
+    }
+
+    pub(super) fn filter_map_sum(data: &[u64]) -> u64 {
+        data.par_iter()
+            .filter(|&&x| x % 3 == 0)
+            .map(|&x| x * 2)
+            .sum()
+    }
+
+    pub(super) fn map_collect(data: &[u64]) -> Vec<u64> {
+        data.par_iter().map(|&x| x * 3).collect()
+    }
+
+    pub(super) fn for_each_mut(data: &mut [u64]) {
+        data.par_iter_mut().for_each(|x| *x = x.wrapping_mul(3));
+    }
+
+    pub(super) fn find_any(data: &[u64], target: u64) -> Option<&u64> {
+        data.par_iter().find_any(|&&x| x == target)
+    }
+
+    pub(super) fn position_first(data: &[u64], target: u64) -> Option<usize> {
+        data.par_iter().position_first(|&x| x == target)
+    }
+
+    pub(super) fn range_sum(len: u64) -> u64 {
+        (0..len).into_par_iter().map(|x| x ^ 5).sum()
+    }
+}
+
+/// The same iterator chains written against both preludes.
+fn iterators(c: &mut Criterion) {
+    let mut group = c.benchmark_group("par_iter");
+    for len in [1_000usize, 1_000_000] {
+        let data: Vec<u64> = (0..len as u64).collect();
+        group.bench_function(BenchmarkId::new("sum/rayon", len), |b| {
+            b.iter(|| black_box(data.par_iter().sum::<u64>()));
+        });
+        group.bench_function(BenchmarkId::new("sum/looma", len), |b| {
+            b.iter(|| black_box(looma_iter::sum(&data)));
+        });
+        group.bench_function(BenchmarkId::new("filter_map_sum/rayon", len), |b| {
+            b.iter(|| {
+                black_box(
+                    data.par_iter()
+                        .filter(|&&x| x % 3 == 0)
+                        .map(|&x| x * 2)
+                        .sum::<u64>(),
+                )
+            });
+        });
+        group.bench_function(BenchmarkId::new("filter_map_sum/looma", len), |b| {
+            b.iter(|| black_box(looma_iter::filter_map_sum(&data)));
+        });
+        group.bench_function(BenchmarkId::new("map_collect/rayon", len), |b| {
+            b.iter(|| black_box(data.par_iter().map(|&x| x * 3).collect::<Vec<u64>>()));
+        });
+        group.bench_function(BenchmarkId::new("map_collect/looma", len), |b| {
+            b.iter(|| black_box(looma_iter::map_collect(&data)));
+        });
+        let mut scratch = data.clone();
+        group.bench_function(BenchmarkId::new("for_each_mut/rayon", len), |b| {
+            b.iter(|| scratch.par_iter_mut().for_each(|x| *x = x.wrapping_mul(3)));
+        });
+        group.bench_function(BenchmarkId::new("for_each_mut/looma", len), |b| {
+            b.iter(|| looma_iter::for_each_mut(&mut scratch));
+        });
+        // The match sits in the middle of one thread's share, not at its start.
+        let target = (len * 5 / 8 + 7) as u64;
+        group.bench_function(BenchmarkId::new("find_any/rayon", len), |b| {
+            b.iter(|| black_box(data.par_iter().find_any(|&&x| x == target)));
+        });
+        group.bench_function(BenchmarkId::new("find_any/looma", len), |b| {
+            b.iter(|| black_box(looma_iter::find_any(&data, target)));
+        });
+        group.bench_function(BenchmarkId::new("position_first/rayon", len), |b| {
+            b.iter(|| black_box(data.par_iter().position_first(|&x| x == target)));
+        });
+        group.bench_function(BenchmarkId::new("position_first/looma", len), |b| {
+            b.iter(|| black_box(looma_iter::position_first(&data, target)));
+        });
+        group.bench_function(BenchmarkId::new("range_sum/rayon", len), |b| {
+            b.iter(|| black_box((0..len as u64).into_par_iter().map(|x| x ^ 5).sum::<u64>()));
+        });
+        group.bench_function(BenchmarkId::new("range_sum/looma", len), |b| {
+            b.iter(|| black_box(looma_iter::range_sum(len as u64)));
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     sum,
@@ -279,6 +377,7 @@ criterion_group!(
     skewed,
     batch,
     join,
-    nested
+    nested,
+    iterators
 );
 criterion_main!(benches);
