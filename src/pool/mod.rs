@@ -85,8 +85,17 @@ impl ThreadPool {
     /// Each participant starts from `init()`, folds the pieces it claims with
     /// `fold`, and hands its final state to `finish`. Every index of `range`
     /// is passed to `fold` exactly once.
-    pub(crate) fn split<S, I, F, D>(&self, range: Range<usize>, init: &I, fold: &F, finish: &D)
-    where
+    ///
+    /// Pieces hold at least `min_len` items (except possibly the last one),
+    /// so ranges of up to `min_len` items run on the calling thread.
+    pub(crate) fn split_min<S, I, F, D>(
+        &self,
+        range: Range<usize>,
+        min_len: usize,
+        init: &I,
+        fold: &F,
+        finish: &D,
+    ) where
         I: Fn() -> S + Sync,
         F: Fn(S, Range<usize>) -> S + Sync,
         D: Fn(S) + Sync,
@@ -95,18 +104,20 @@ impl ThreadPool {
         if len == 0 {
             return;
         }
-        if len > 1
+        let min_len = min_len.max(1);
+        if len > min_len
             && context::max_threads() != Some(1)
             && let Some(me) = self.current_participant()
         {
             // Nested call: the pool is already running a round, so share
             // its threads through the work-stealing deques instead.
-            let leaf = (len / (self.num_threads() * NESTED_LEAVES_PER_THREAD)).max(1);
+            let leaf = (len / (self.num_threads() * NESTED_LEAVES_PER_THREAD)).max(min_len);
             self.split_nested(me, range, leaf, init, fold, finish);
             return;
         }
-        let active = self.parallelism();
-        if len == 1 || active == 1 {
+        // No point waking more threads than there are pieces.
+        let active = self.parallelism().min(len.div_ceil(min_len));
+        if len <= min_len || active == 1 {
             finish(fold(init(), range));
             return;
         }
@@ -118,7 +129,8 @@ impl ThreadPool {
             #[allow(clippy::unnecessary_min_or_max)]
             let round = (range.end - base).min(sched::MAX_ROUND);
             let slots = session.slots(active);
-            let grain = sched::partition(slots, round);
+            let grain =
+                sched::partition(slots, round).max(u32::try_from(min_len).unwrap_or(u32::MAX));
             session.run(active, &|me| {
                 let counters = self.registry.stats().of(me);
                 finish(sched::fold(slots, me, base, grain, counters, init(), fold));

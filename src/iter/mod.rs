@@ -52,7 +52,7 @@ use core::iter::{Product, Sum};
 use core::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub use adapters::{Cloned, Copied, Enumerate, Filter, FilterMap, Map, WithCancel, Zip};
+pub use adapters::{Cloned, Copied, Enumerate, Filter, FilterMap, Map, MinLen, WithCancel, Zip};
 pub use collect::FromParallelIterator;
 pub use sources::{
     Chunks, ChunksMut, IntoIter, IntoParallelRefIterator, IntoParallelRefMutIterator, Iter,
@@ -133,6 +133,13 @@ pub trait ParallelIterator: Sized + Sync {
     #[doc(hidden)]
     fn base_len(&self, _: Internal) -> usize;
 
+    /// The smallest number of base indices worth handing to a thread as
+    /// one piece. Set by [`with_min_len`](IndexedParallelIterator::with_min_len).
+    #[doc(hidden)]
+    fn min_len(&self, _: Internal) -> usize {
+        1
+    }
+
     /// A sequential iterator over the items that come from the base
     /// indices in `range`.
     ///
@@ -158,10 +165,14 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(Self::Item) + Sync,
     {
         pool::with_current(|pool| {
-            pool.for_each_range(0..self.base_len(Internal), |range| {
-                // SAFETY: the pool passes every index exactly once.
-                unsafe { self.piece(Internal, range) }.for_each(&f);
-            });
+            pool.for_each_range_min(
+                0..self.base_len(Internal),
+                self.min_len(Internal),
+                |range| {
+                    // SAFETY: the pool passes every index exactly once.
+                    unsafe { self.piece(Internal, range) }.for_each(&f);
+                },
+            );
         });
     }
 
@@ -530,6 +541,27 @@ pub trait IndexedParallelIterator: ParallelIterator {
         Enumerate::new(self)
     }
 
+    /// Hands out at least `min` items at a time, so that inputs of up to
+    /// `min` items run on the calling thread and larger ones use at most
+    /// `len / min` threads.
+    ///
+    /// Dispatching a parallel call costs a few microseconds, which is more
+    /// than a cheap loop over a few thousand items takes on one core. Set
+    /// `min` to the number of items that take roughly 10 to 50 µs, and
+    /// small inputs skip the pool without a separate sequential path.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let values: Vec<u64> = (0..1000).collect();
+    /// // Under 100k items: summed on the calling thread.
+    /// let sum: u64 = values.par_iter().with_min_len(100_000).sum();
+    /// assert_eq!(sum, 499_500);
+    /// ```
+    fn with_min_len(self, min: usize) -> MinLen<Self> {
+        MinLen::new(self, min)
+    }
+
     /// Walks two indexed iterators in lockstep, stopping at the shorter.
     ///
     /// ```
@@ -651,7 +683,15 @@ where
     I: ParallelIterator,
     T: Send,
 {
-    pool::with_current(|pool| pool.fold_reduce(0..iter.base_len(Internal), identity, fold, reduce))
+    pool::with_current(|pool| {
+        pool.fold_reduce_min(
+            0..iter.base_len(Internal),
+            iter.min_len(Internal),
+            identity,
+            fold,
+            reduce,
+        )
+    })
 }
 
 /// Shared engine of the early-exit consumers.
@@ -680,8 +720,9 @@ where
         (a, b) => a.or(b),
     };
     pool::with_current(|pool| {
-        pool.fold_reduce(
+        pool.fold_reduce_min(
             0..iter.base_len(Internal),
+            iter.min_len(Internal),
             || None,
             |mut best, range| {
                 let mut start = range.start;

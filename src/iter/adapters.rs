@@ -41,6 +41,10 @@ where
         self.base.base_len(Internal)
     }
 
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
+    }
+
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }.map(&self.f)
@@ -82,6 +86,10 @@ where
         self.base.base_len(Internal)
     }
 
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
+    }
+
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }.filter(&self.predicate)
@@ -113,6 +121,10 @@ where
         self.base.base_len(Internal)
     }
 
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
+    }
+
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }.filter_map(&self.f)
@@ -142,6 +154,10 @@ where
 
     fn base_len(&self, _: Internal) -> usize {
         self.base.base_len(Internal)
+    }
+
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
     }
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
@@ -185,6 +201,10 @@ where
         self.base.base_len(Internal)
     }
 
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
+    }
+
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }.cloned()
@@ -220,6 +240,10 @@ impl<I: IndexedParallelIterator> ParallelIterator for Enumerate<I> {
 
     fn base_len(&self, _: Internal) -> usize {
         self.base.base_len(Internal)
+    }
+
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
     }
 
     unsafe fn piece(
@@ -269,6 +293,10 @@ impl<A: IndexedParallelIterator, B: IndexedParallelIterator> ParallelIterator fo
         self.a.base_len(Internal).min(self.b.base_len(Internal))
     }
 
+    fn min_len(&self, _: Internal) -> usize {
+        self.a.min_len(Internal).max(self.b.min_len(Internal))
+    }
+
     unsafe fn piece(
         &self,
         _: Internal,
@@ -291,6 +319,47 @@ impl<A: IndexedParallelIterator, B: IndexedParallelIterator> IndexedParallelIter
     }
 }
 
+/// See [`IndexedParallelIterator::with_min_len`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct MinLen<I> {
+    base: I,
+    min: usize,
+}
+
+impl<I> MinLen<I> {
+    pub(super) fn new(base: I, min: usize) -> Self {
+        Self {
+            base,
+            min: min.max(1),
+        }
+    }
+}
+
+impl<I: IndexedParallelIterator> ParallelIterator for MinLen<I> {
+    type Item = I::Item;
+    const EXACT: bool = I::EXACT;
+
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
+    }
+
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal).max(self.min)
+    }
+
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(Internal, range) }
+    }
+}
+
+impl<I: IndexedParallelIterator> IndexedParallelIterator for MinLen<I> {
+    fn truncate(&mut self, _: Internal, len: usize) {
+        self.base.truncate(Internal, len);
+    }
+}
+
 /// See [`ParallelIterator::with_cancel`].
 #[derive(Clone, Debug)]
 #[must_use = "parallel iterators do nothing until a consumer is called"]
@@ -310,6 +379,10 @@ impl<I: ParallelIterator> ParallelIterator for WithCancel<'_, I> {
 
     fn base_len(&self, _: Internal) -> usize {
         self.base.base_len(Internal)
+    }
+
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
     }
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {

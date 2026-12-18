@@ -70,10 +70,29 @@ impl ThreadPool {
         F: Fn(T, Range<usize>) -> T + Sync,
         R: Fn(T, T) -> T + Sync,
     {
+        self.fold_reduce_min(range, 1, identity, fold, reduce)
+    }
+
+    /// [`fold_reduce`](Self::fold_reduce) with pieces of at least
+    /// `min_len` items.
+    pub(crate) fn fold_reduce_min<T, Id, F, R>(
+        &self,
+        range: Range<usize>,
+        min_len: usize,
+        identity: Id,
+        fold: F,
+        reduce: R,
+    ) -> T
+    where
+        T: Send,
+        Id: Fn() -> T + Sync,
+        F: Fn(T, Range<usize>) -> T + Sync,
+        R: Fn(T, T) -> T + Sync,
+    {
         // One slot on the caller's stack. `reduce` runs outside the lock, so
         // user code never runs while it is held.
         let merged = MergeSlot::new();
-        self.split(range, &identity, &fold, &|partial| {
+        self.split_min(range, min_len, &identity, &fold, &|partial| {
             let mut partial = partial;
             while let Err((stored, mine)) = merged.put_or_take(partial) {
                 partial = reduce(stored, mine);
