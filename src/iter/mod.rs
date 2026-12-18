@@ -50,7 +50,7 @@ mod sources;
 
 use core::iter::{Product, Sum};
 use core::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub use adapters::{
     Cloned, Copied, Enumerate, Filter, FilterMap, Fold, Map, MapInit, MinLen, WithCancel, Zip,
@@ -586,6 +586,153 @@ pub trait ParallelIterator: Sized + Sync {
         P: Fn(Self::Item) -> bool + Sync,
     {
         !self.any(|item| !predicate(item))
+    }
+
+    /// Applies `f` to items until it returns some, stopping all threads
+    /// soon after; returns that result. Not necessarily the first in
+    /// iteration order.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let words = ["7", "x", "42", "y"];
+    /// let number = words.par_iter().find_map_any(|w| w.parse::<u32>().ok());
+    /// assert!(matches!(number, Some(7 | 42)));
+    /// ```
+    fn find_map_any<F, R>(self, f: F) -> Option<R>
+    where
+        F: Fn(Self::Item) -> Option<R> + Sync,
+        R: Send,
+    {
+        search(&self, false, &|block| {
+            // SAFETY: see `search`.
+            let found = unsafe { self.piece(Internal, block.clone()) }.find_map(&f)?;
+            Some((block.start, found))
+        })
+        .map(|(_, found)| found)
+    }
+
+    /// Returns `f` of the first item, in iteration order, for which it
+    /// returns some.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let words = ["x", "7", "y", "42"];
+    /// assert_eq!(words.par_iter().find_map_first(|w| w.parse::<u32>().ok()), Some(7));
+    /// ```
+    fn find_map_first<F, R>(self, f: F) -> Option<R>
+    where
+        F: Fn(Self::Item) -> Option<R> + Sync,
+        R: Send,
+    {
+        search(&self, true, &|block| {
+            // SAFETY: see `search`.
+            let found = unsafe { self.piece(Internal, block.clone()) }.find_map(&f)?;
+            Some((block.start, found))
+        })
+        .map(|(_, found)| found)
+    }
+
+    /// Calls `f` on every item until one call returns an error, then stops
+    /// all threads soon after and returns that error.
+    ///
+    /// If several items fail, which error is returned is unspecified.
+    /// Items after the failing one may or may not have been processed.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let inputs = ["1", "2", "three", "4"];
+    /// let result = inputs.par_iter().try_for_each(|s| s.parse::<u32>().map(drop));
+    /// assert!(result.is_err());
+    /// assert!(inputs[..2].par_iter().try_for_each(|s| s.parse::<u32>().map(drop)).is_ok());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error returned by `f`.
+    fn try_for_each<F, E>(self, f: F) -> Result<(), E>
+    where
+        F: Fn(Self::Item) -> Result<(), E> + Sync,
+        E: Send,
+    {
+        let failed = search(&self, false, &|block| {
+            // SAFETY: see `search`.
+            let error = unsafe { self.piece(Internal, block.clone()) }
+                .try_for_each(&f)
+                .err()?;
+            Some((block.start, error))
+        });
+        match failed {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Combines the `Ok` values of an iterator of results with `op`,
+    /// stopping all threads soon after an item or a call of `op` is an
+    /// error, and returning that error.
+    ///
+    /// `op` must be associative and commutative, and `identity()` must be
+    /// its identity element. If several errors occur, which one is
+    /// returned is unspecified.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let checked_sum = |values: &[u8]| {
+    ///     values
+    ///         .par_iter()
+    ///         .map(|&v| Ok::<u8, &str>(v))
+    ///         .try_reduce(|| 0, |a, b| a.checked_add(b).ok_or("overflow"))
+    /// };
+    /// assert_eq!(checked_sum(&[1, 2, 3]), Ok(6));
+    /// assert_eq!(checked_sum(&[200, 100]), Err("overflow"));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error yielded by the iterator or returned by `op`.
+    fn try_reduce<T, E, Id, Op>(self, identity: Id, op: Op) -> Result<T, E>
+    where
+        Self: ParallelIterator<Item = Result<T, E>>,
+        T: Send,
+        E: Send,
+        Id: Fn() -> T + Sync,
+        Op: Fn(T, T) -> Result<T, E> + Sync,
+    {
+        let stop = AtomicBool::new(false);
+        let combine = |a: Result<T, E>, b: Result<T, E>| match (a, b) {
+            (Ok(a), Ok(b)) => op(a, b).inspect_err(|_| stop.store(true, Ordering::Relaxed)),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        };
+        fold_reduce(
+            &self,
+            &|| Ok(identity()),
+            &|acc, range| {
+                // SAFETY: see `fold_reduce`.
+                let items = unsafe { self.piece(Internal, range) };
+                if acc.is_err() || stop.load(Ordering::Relaxed) {
+                    // A failure was seen: drop the items unprocessed.
+                    drop(items);
+                    return acc;
+                }
+                let mut acc = acc?;
+                for item in items {
+                    let next = item.and_then(|value| op(acc, value));
+                    acc = match next {
+                        Ok(value) => value,
+                        Err(error) => {
+                            stop.store(true, Ordering::Relaxed);
+                            return Err(error);
+                        }
+                    };
+                }
+                Ok(acc)
+            },
+            &combine,
+        )
     }
 }
 

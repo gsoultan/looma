@@ -5,9 +5,10 @@
 
 use core::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::{Internal, IntoParallelIterator, ParallelIterator};
-use crate::pool;
+use crate::{CancelToken, pool};
 
 /// Conversion from a [`ParallelIterator`], used by
 /// [`collect`](ParallelIterator::collect).
@@ -32,6 +33,83 @@ impl<T: Send> FromParallelIterator<T> for Vec<T> {
             in_runs(&iter)
         }
     }
+}
+
+/// Collects an iterator of results: `Ok` with every value if no item is
+/// an error, otherwise `Err` with one of the errors. All threads stop soon
+/// after the first error.
+///
+/// ```
+/// use looma::prelude::*;
+///
+/// let parsed: Result<Vec<u32>, _> = ["1", "2", "3"].par_iter().map(|s| s.parse::<u32>()).collect();
+/// assert_eq!(parsed, Ok(vec![1, 2, 3]));
+/// let parsed: Result<Vec<u32>, _> = ["1", "x", "3"].par_iter().map(|s| s.parse::<u32>()).collect();
+/// assert!(parsed.is_err());
+/// ```
+impl<C, T, E> FromParallelIterator<Result<T, E>> for Result<C, E>
+where
+    C: FromParallelIterator<T>,
+    T: Send,
+    E: Send,
+{
+    fn from_par_iter<I>(iter: I) -> Self
+    where
+        I: IntoParallelIterator<Item = Result<T, E>>,
+    {
+        let error = Mutex::new(None);
+        let token = CancelToken::new();
+        let values = C::from_par_iter(iter.into_par_iter().with_cancel(&token).filter_map(
+            |item| match item {
+                Ok(value) => Some(value),
+                Err(failure) => {
+                    lock(&error).get_or_insert(failure);
+                    token.cancel();
+                    None
+                }
+            },
+        ));
+        match error.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some(failure) => Err(failure),
+            None => Ok(values),
+        }
+    }
+}
+
+/// Collects an iterator of options: `Some` with every value if no item is
+/// `None`, otherwise `None`. All threads stop soon after the first `None`.
+///
+/// ```
+/// use looma::prelude::*;
+///
+/// let halves: Option<Vec<u32>> = [2, 4, 6].par_iter().map(|x| (x % 2 == 0).then(|| x / 2)).collect();
+/// assert_eq!(halves, Some(vec![1, 2, 3]));
+/// let halves: Option<Vec<u32>> = [2, 5, 6].par_iter().map(|x| (x % 2 == 0).then(|| x / 2)).collect();
+/// assert_eq!(halves, None);
+/// ```
+impl<C, T> FromParallelIterator<Option<T>> for Option<C>
+where
+    C: FromParallelIterator<T>,
+    T: Send,
+{
+    fn from_par_iter<I>(iter: I) -> Self
+    where
+        I: IntoParallelIterator<Item = Option<T>>,
+    {
+        let token = CancelToken::new();
+        let values =
+            C::from_par_iter(iter.into_par_iter().with_cancel(&token).filter_map(|item| {
+                if item.is_none() {
+                    token.cancel();
+                }
+                item
+            }));
+        (!token.is_cancelled()).then_some(values)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A raw pointer that may be shared between threads, for writing disjoint

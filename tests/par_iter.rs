@@ -433,6 +433,142 @@ fn map_init_for_each_init_and_fold() {
 }
 
 #[test]
+fn fallible_consumers_stop_on_the_first_error() {
+    let pool = pool();
+    let n = scaled(1_000_000, 2000);
+    pool.install(|| {
+        // try_for_each: Ok when nothing fails, an error and an early stop
+        // when something does.
+        let visited = AtomicUsize::new(0);
+        let ok = (0..n).into_par_iter().try_for_each(|_| {
+            visited.fetch_add(1, Ordering::Relaxed);
+            Ok::<(), usize>(())
+        });
+        assert_eq!(ok, Ok(()));
+        assert_eq!(visited.swap(0, Ordering::Relaxed), n);
+        let failed = (0..n).into_par_iter().try_for_each(|i| {
+            visited.fetch_add(1, Ordering::Relaxed);
+            if i % (n / 4) == 7 { Err(i) } else { Ok(()) }
+        });
+        assert!(matches!(failed, Err(i) if i % (n / 4) == 7));
+        if !cfg!(miri) {
+            assert!(
+                visited.into_inner() < n / 2,
+                "try_for_each did not stop early"
+            );
+        }
+
+        // try_reduce: errors from items and from `op`.
+        let sum = (0..n as u64)
+            .into_par_iter()
+            .map(Ok::<u64, String>)
+            .try_reduce(|| 0, |a, b| Ok(a + b));
+        assert_eq!(sum, Ok((0..n as u64).sum()));
+        let bad = (0..n)
+            .into_par_iter()
+            .map(|i| if i == n / 3 { Err(i) } else { Ok(i) })
+            .try_reduce(|| 0, |a, b| Ok(a.max(b)));
+        assert_eq!(bad, Err(n / 3));
+        let overflow = (0..n as u64)
+            .into_par_iter()
+            .map(Ok::<u64, &str>)
+            .try_reduce(
+                || 0,
+                |a, b| {
+                    if a + b > 1000 {
+                        Err("too big")
+                    } else {
+                        Ok(a + b)
+                    }
+                },
+            );
+        assert_eq!(overflow, Err("too big"));
+        let empty: Result<u64, ()> = (0..0u64)
+            .into_par_iter()
+            .map(Ok)
+            .try_reduce(|| 5, |a, b| Ok(a + b));
+        assert_eq!(empty, Ok(5));
+
+        // find_map_any / find_map_first.
+        let first = (0..n)
+            .into_par_iter()
+            .find_map_first(|i| (i % 1000 == 999).then_some(i * 2));
+        assert_eq!(first, Some(999 * 2));
+        let any = (0..n)
+            .into_par_iter()
+            .find_map_any(|i| (i % 1000 == 999).then_some(i));
+        assert!(any.is_some_and(|i| i % 1000 == 999));
+        assert_eq!((0..n).into_par_iter().find_map_any(|_| None::<usize>), None);
+
+        // Collecting into Result and Option keeps order.
+        let all: Result<Vec<usize>, usize> = (0..n).into_par_iter().map(Ok).collect();
+        assert_eq!(all.unwrap(), (0..n).collect::<Vec<_>>());
+        let none_failed: Result<Vec<usize>, usize> = (0..n)
+            .into_par_iter()
+            .map(|i| if i == n - 1 { Err(i) } else { Ok(i) })
+            .collect();
+        assert_eq!(none_failed, Err(n - 1));
+        let some: Option<Vec<usize>> = (0..n).into_par_iter().map(Some).collect();
+        assert_eq!(some.map(|v| v.len()), Some(n));
+        let none: Option<Vec<usize>> = (0..n)
+            .into_par_iter()
+            .map(|i| (i != 5).then_some(i))
+            .collect();
+        assert_eq!(none, None);
+    });
+}
+
+#[test]
+fn fallible_consumers_drop_owned_items_exactly_once() {
+    let pool = pool();
+    let n = scaled(3000, 130);
+    let live = Arc::new(AtomicUsize::new(0));
+    pool.install(|| {
+        let failed = Tracked::many(n, &live).into_par_iter().try_for_each(|t| {
+            if t.value == n / 2 {
+                Err(t.value)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(failed, Err(n / 2));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        let failed = Tracked::many(n, &live)
+            .into_par_iter()
+            .map(|t| {
+                if t.value == n / 3 {
+                    Err(t.value)
+                } else {
+                    Ok(t.value)
+                }
+            })
+            .try_reduce(|| 0, |a, b| Ok(a + b));
+        assert_eq!(failed, Err(n / 3));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        let collected: Result<Vec<Tracked>, usize> = Tracked::many(n, &live)
+            .into_par_iter()
+            .map(|t| {
+                if t.value == n / 4 {
+                    Err(t.value)
+                } else {
+                    Ok(t)
+                }
+            })
+            .collect();
+        assert_eq!(collected.map(|v| v.len()), Err(n / 4));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        let collected: Result<Vec<Tracked>, usize> =
+            Tracked::many(n, &live).into_par_iter().map(Ok).collect();
+        assert_eq!(collected.as_ref().map(Vec::len), Ok(n));
+        drop(collected);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
 fn owned_items_are_moved_or_dropped_exactly_once() {
     let pool = pool();
     let n = scaled(3000, 130);
