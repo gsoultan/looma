@@ -4,8 +4,11 @@
 //! # looma
 //!
 //! A data-parallel runtime built for throughput: parallel iterators, loops,
-//! reductions and `join` with no heap allocation per call, low dispatch
-//! latency, and idle threads that go to sleep instead of burning CPU.
+//! reductions, sorts and `join` with no heap allocation per call, low
+//! dispatch latency, and idle threads that go to sleep instead of burning
+//! CPU. The exceptions are the calls that must build something
+//! (`collect`, `unzip`, `partition`, the stable `par_sort`) and [`scope`],
+//! which boxes each spawned task.
 //!
 //! ## Quick start
 //!
@@ -94,9 +97,12 @@
 //! | Same result bits on every run and thread count | [`map_reduce_deterministic`], [`fold_reduce_deterministic`] |
 //! | Two tasks, or recursive divide-and-conquer | [`join`] |
 //! | A batch of unrelated tasks | [`run_all`] |
+//! | Tasks of different types, spawned as you go | [`scope`] (allocates per task) |
 //! | Once on every thread | [`broadcast`] |
 //! | Cap the threads a region may use | [`with_max_threads`] |
 //! | Iterator chains (`map`, `filter`, `sum`, `collect`, ...) | [`prelude`] |
+//! | Sort a slice | `par_sort`, `par_sort_unstable` on [`iter::ParallelSliceMut`] |
+//! | Stop at the first error | `try_for_each`, `try_reduce`, or `collect` into `Result` |
 //! | Stop at the first match | `find_any`, `find_first`, `any`, `all`, `position_first` on [`iter::ParallelIterator`] |
 //! | Stop on demand | [`CancelToken`] with [`for_each_range_cancellable`] or `with_cancel` |
 //!
@@ -172,6 +178,8 @@
 //!   creating another pool.
 //! * The `stats` feature exposes live per-thread counters (steals, items,
 //!   idle time) through `ThreadPool::worker_stats`.
+//! * [`CancelToken`] stops any parallel call cooperatively, from inside or
+//!   from another thread.
 //!
 //! ## Panics
 //!
@@ -213,7 +221,9 @@ pub use pool::{BuildError, ThreadPool, ThreadPoolBuilder, with_max_threads};
 #[cfg(feature = "stats")]
 pub use stats::WorkerStats;
 
-/// Number of threads in the global pool, creating it if necessary.
+/// Number of threads in the current pool: the pool of the innermost
+/// enclosing [`ThreadPool::install`] or parallel closure, otherwise the
+/// global pool (created if necessary).
 #[must_use]
 pub fn current_num_threads() -> usize {
     pool::with_current(ThreadPool::num_threads)

@@ -6,10 +6,55 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Parallel sorts on slices: `par_sort`, `par_sort_by`, `par_sort_by_key`
+  (stable, one buffer of the slice's length) and `par_sort_unstable`,
+  `par_sort_unstable_by`, `par_sort_unstable_by_key` (no allocation).
+- Fallible and searching consumers: `try_for_each`, `try_reduce`,
+  `find_map_any`, `find_map_first`, and `collect` into `Result<C, E>` and
+  `Option<C>`, which stop at the first error.
+- Adapters: `take`, `skip`, `step_by`, `map_init`, `fold` and
+  `with_min_len`; consumers `for_each_init`, `min_by`, `max_by`,
+  `unzip` and `partition`.
+- Sources: `par_chunks_exact`, `par_chunks_exact_mut`, `par_windows`,
+  inclusive ranges (`a..=b`, including ranges that end at the type's
+  maximum), and `u128` / `i128` ranges.
+- `collect` into `String`, `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`,
+  `VecDeque`, `BinaryHeap` and `Box<[T]>`, and a `ParallelExtend` trait
+  (`par_extend`) for `Vec`.
+- `scope` and `Scope::spawn` for tasks of different types that borrow
+  from the caller. This API boxes each task; it is the one part of looma
+  that allocates per task.
+- `ThreadPoolBuilder::thread_name`, `start_handler` and `exit_handler`.
+- Benchmarks for the new operations, tiny inputs and concurrent
+  submitters, and a nightly workflow that runs a five-minute wake-up soak
+  test on Linux, macOS and Windows and keeps benchmark results.
+- loom models of the epoch signal's sleep and wake-up handshake and of
+  the completion latch; seeded property tests; panic tests for every
+  operation.
+
 ### Changed
 
+- A top-level call made while another thread's call occupies the pool no
+  longer waits for it: the caller works through its own range and moves
+  the rest onto the pool once it is free. A top-level `join` on a busy
+  pool runs both closures on the calling thread. `broadcast` still waits.
+- `min_by_key` and `max_by_key` call the key function once per item
+  instead of once per comparison, so the key type must now be `Send`.
+- `ParallelIterator` and `IndexedParallelIterator` are sealed: they can
+  be used but no longer implemented outside looma, so that their
+  internals can change without a breaking release.
+- `collect` after a `filter` reuses the first thread's buffer for the
+  result, saving one copy (about 25% faster on one million items).
 - The minimum supported Rust version is now 1.88 (was 1.100). CI runs
   the full test suite on 1.88.
+
+### Fixed
+
+- `current_num_threads` was documented as reporting the global pool; it
+  reports the current pool, and now says so.
+- A flaky `CancelToken` doctest.
 
 ## [0.2.0] - 2026-12-15
 
