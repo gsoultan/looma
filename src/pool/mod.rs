@@ -29,6 +29,11 @@ use crate::sched;
 /// pieces balance uneven work better; fewer cost less bookkeeping.
 const NESTED_LEAVES_PER_THREAD: usize = 8;
 
+/// How many pieces per pool thread a loop is cut into while it runs on
+/// its calling thread because the pool is busy with another call. Between
+/// two pieces, the caller checks whether the pool has become free.
+const BUSY_PIECES_PER_THREAD: usize = 16;
+
 /// A fixed set of worker threads that run data-parallel loops.
 ///
 /// The thread that calls a parallel method takes part in the work as
@@ -85,8 +90,17 @@ impl ThreadPool {
     /// Each participant starts from `init()`, folds the pieces it claims with
     /// `fold`, and hands its final state to `finish`. Every index of `range`
     /// is passed to `fold` exactly once.
-    pub(crate) fn split<S, I, F, D>(&self, range: Range<usize>, init: &I, fold: &F, finish: &D)
-    where
+    ///
+    /// Pieces hold at least `min_len` items (except possibly the last one),
+    /// so ranges of up to `min_len` items run on the calling thread.
+    pub(crate) fn split_min<S, I, F, D>(
+        &self,
+        range: Range<usize>,
+        min_len: usize,
+        init: &I,
+        fold: &F,
+        finish: &D,
+    ) where
         I: Fn() -> S + Sync,
         F: Fn(S, Range<usize>) -> S + Sync,
         D: Fn(S) + Sync,
@@ -95,30 +109,38 @@ impl ThreadPool {
         if len == 0 {
             return;
         }
-        if len > 1
+        let min_len = min_len.max(1);
+        if len > min_len
             && context::max_threads() != Some(1)
             && let Some(me) = self.current_participant()
         {
             // Nested call: the pool is already running a round, so share
             // its threads through the work-stealing deques instead.
-            let leaf = (len / (self.num_threads() * NESTED_LEAVES_PER_THREAD)).max(1);
+            let leaf = (len / (self.num_threads() * NESTED_LEAVES_PER_THREAD)).max(min_len);
             self.split_nested(me, range, leaf, init, fold, finish);
             return;
         }
-        let active = self.parallelism();
-        if len == 1 || active == 1 {
+        // No point waking more threads than there are pieces.
+        let active = self.parallelism().min(len.div_ceil(min_len));
+        if len <= min_len || active == 1 {
             finish(fold(init(), range));
             return;
         }
 
-        let session = self.registry.begin(self);
+        let Some((session, range)) =
+            self.begin_or_work_here(range, min_len, active, init, fold, finish)
+        else {
+            return;
+        };
+        let active = active.min(range.len().div_ceil(min_len));
         let mut base = range.start;
         while base < range.end {
             // A no-op on 32-bit targets, where `MAX_ROUND == usize::MAX`.
             #[allow(clippy::unnecessary_min_or_max)]
             let round = (range.end - base).min(sched::MAX_ROUND);
             let slots = session.slots(active);
-            let grain = sched::partition(slots, round);
+            let grain =
+                sched::partition(slots, round).max(u32::try_from(min_len).unwrap_or(u32::MAX));
             session.run(active, &|me| {
                 let counters = self.registry.stats().of(me);
                 finish(sched::fold(slots, me, base, grain, counters, init(), fold));
@@ -129,6 +151,54 @@ impl ThreadPool {
 }
 
 impl ThreadPool {
+    /// Starts a session for a top-level loop over `range`.
+    ///
+    /// If another thread is running a call on this pool, waiting for it
+    /// would leave this thread idle while every core is busy anyway. So
+    /// this thread folds the range itself, piece by piece, and retries
+    /// after each piece; once the pool is free, the rest of the range goes
+    /// to the pool. Returns the session and the part of `range` left for
+    /// it, or `None` if this thread did the whole range (and called
+    /// `finish` on its state).
+    fn begin_or_work_here<'p, S, I, F, D>(
+        &'p self,
+        mut range: Range<usize>,
+        min_len: usize,
+        active: usize,
+        init: &I,
+        fold: &F,
+        finish: &D,
+    ) -> Option<(registry::Session<'p>, Range<usize>)>
+    where
+        I: Fn() -> S + Sync,
+        F: Fn(S, Range<usize>) -> S + Sync,
+        D: Fn(S) + Sync,
+    {
+        if let Some(session) = self.registry.try_begin(self) {
+            return Some((session, range));
+        }
+        // About the grain each participant would have claimed.
+        let chunk = (range.len() / (active * BUSY_PIECES_PER_THREAD)).max(min_len);
+        let mut state = init();
+        loop {
+            let piece = range.start..range.end.min(range.start.saturating_add(chunk));
+            range.start = piece.end;
+            state = fold(state, piece);
+            if range.len() <= min_len {
+                // Not worth a round any more.
+                if !range.is_empty() {
+                    state = fold(state, range);
+                }
+                finish(state);
+                return None;
+            }
+            if let Some(session) = self.registry.try_begin(self) {
+                finish(state);
+                return Some((session, range));
+            }
+        }
+    }
+
     /// [`split`](Self::split) for a call made by participant `me` from
     /// inside a round: lazy binary splitting on top of nested `join`.
     ///

@@ -193,6 +193,69 @@ fn concurrent_submitters_share_one_pool() {
 }
 
 #[test]
+fn a_call_from_another_thread_does_not_wait_for_a_busy_pool() {
+    use std::sync::atomic::AtomicBool;
+
+    let pool = ThreadPool::builder().num_threads(4).build().unwrap();
+    let other_done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Holds the pool until the other thread's calls have finished.
+        scope.spawn(|| {
+            pool.for_each_index(0..4, |_| {
+                while !other_done.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            });
+        });
+        scope.spawn(|| {
+            // Give the first call a moment to start; correctness does not
+            // depend on it.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let n = size(100_000);
+            for _ in 0..3 {
+                let sum = pool.map_reduce(0..n, || 0, |i| i, |a, b| a + b);
+                assert_eq!(sum, n * (n - 1) / 2);
+                let (a, b) = pool.join(|| 1, || 2);
+                assert_eq!((a, b), (1, 2));
+                let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+                pool.for_each_index(0..n, |i| {
+                    hits[i].fetch_add(1, Ordering::Relaxed);
+                });
+                assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+            }
+            other_done.store(true, Ordering::Release);
+        });
+    });
+}
+
+#[test]
+fn concurrent_submitters_with_mixed_calls() {
+    let pool = ThreadPool::builder().num_threads(4).build().unwrap();
+    std::thread::scope(|scope| {
+        for t in 0..6 {
+            let pool = &pool;
+            scope.spawn(move || {
+                for round in 0..if cfg!(miri) { 3 } else { 100 } {
+                    let n = [10, 1000, size(50_000)][(t + round) % 3];
+                    let sum =
+                        pool.fold_reduce(0..n, || 0, |acc, r| acc + r.sum::<usize>(), |a, b| a + b);
+                    assert_eq!(sum, n * (n - 1) / 2);
+                    let nested = pool.map_reduce(
+                        0..8,
+                        || 0,
+                        |r| pool.map_reduce(0..n, || 0, |i| i + r, |a, b| a + b),
+                        |a, b| a + b,
+                    );
+                    assert_eq!(nested, 8 * (n * (n - 1) / 2) + n * 28);
+                    let det = pool.map_reduce_deterministic(0..n, 64, || 0, |i| i, |a, b| a + b);
+                    assert_eq!(det, n * (n - 1) / 2);
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn many_back_to_back_rounds() {
     let pool = ThreadPool::builder()
         .num_threads(4)
@@ -241,4 +304,86 @@ fn pool_drops_cleanly_while_parked() {
     pool.for_each_index(0..100, |_| {});
     std::thread::sleep(std::time::Duration::from_millis(20));
     drop(pool);
+}
+
+/// Loops longer than `u32::MAX` items run in several rounds. Summing only
+/// the piece lengths keeps this fast while every round still runs.
+#[cfg(all(target_pointer_width = "64", not(miri)))]
+#[test]
+fn loops_longer_than_u32_max_run_in_several_rounds() {
+    let len = (1usize << 33) + 12_345;
+    for pool in pools() {
+        let covered = pool.fold_reduce(
+            0..len,
+            || 0usize,
+            |acc, piece| acc + piece.len(),
+            |a, b| a + b,
+        );
+        assert_eq!(covered, len);
+        // Pieces must stay inside the range and must not overlap.
+        let max_end = AtomicUsize::new(0);
+        let pieces = AtomicUsize::new(0);
+        pool.for_each_range(5..len, |piece| {
+            assert!(piece.start >= 5 && piece.end <= len && !piece.is_empty());
+            max_end.fetch_max(piece.end, Ordering::Relaxed);
+            pieces.fetch_add(piece.len(), Ordering::Relaxed);
+        });
+        assert_eq!(pieces.into_inner(), len - 5);
+        assert_eq!(max_end.into_inner(), len);
+    }
+}
+
+#[test]
+fn thread_names_and_start_and_exit_handlers() {
+    use std::sync::{Arc, Mutex};
+
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let exited = Arc::new(AtomicUsize::new(0));
+    let pool = {
+        let started = Arc::clone(&started);
+        let exited = Arc::clone(&exited);
+        ThreadPool::builder()
+            .num_threads(4)
+            .thread_name(|i| format!("worker #{i}"))
+            .start_handler(move |i| started.lock().unwrap().push(i))
+            .exit_handler(move |_| {
+                exited.fetch_add(1, Ordering::Relaxed);
+            })
+            .build()
+            .unwrap()
+    };
+    let names = Mutex::new(Vec::new());
+    pool.broadcast(|ctx| {
+        if ctx.index() > 0 {
+            let name = std::thread::current().name().map(str::to_owned);
+            names.lock().unwrap().push((ctx.index(), name));
+        }
+    });
+    let mut names = names.into_inner().unwrap();
+    names.sort();
+    assert_eq!(
+        names,
+        (1..4)
+            .map(|i| (i, Some(format!("worker #{i}"))))
+            .collect::<Vec<_>>()
+    );
+    // Every worker ran its start handler before taking part in the call.
+    let mut seen = started.lock().unwrap().clone();
+    seen.sort_unstable();
+    assert_eq!(seen, [1, 2, 3]);
+    assert_eq!(exited.load(Ordering::Relaxed), 0);
+    drop(pool);
+    assert_eq!(exited.load(Ordering::Relaxed), 3);
+
+    // Default names.
+    let pool = ThreadPool::builder().num_threads(2).build().unwrap();
+    pool.broadcast(|ctx| {
+        if ctx.index() == 1 {
+            assert_eq!(std::thread::current().name(), Some("looma-1"));
+        }
+    });
+    assert!(
+        format!("{:?}", ThreadPool::builder().thread_name(|_| String::new()))
+            .contains("thread_name: true")
+    );
 }

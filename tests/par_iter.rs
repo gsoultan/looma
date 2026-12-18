@@ -223,6 +223,595 @@ fn zip_and_enumerate() {
 }
 
 #[test]
+fn zip_truncates_every_indexed_iterator_to_the_shorter_side() {
+    let pool = pool();
+    let long: Vec<u32> = (0..1000).collect();
+    let short: Vec<u32> = (0..37).collect();
+    pool.install(|| {
+        // `map`, `copied`, `cloned` and `enumerate` on the longer side.
+        let got: Vec<(u32, u32)> = long
+            .par_iter()
+            .map(|x| x * 2)
+            .zip(short.par_iter().copied())
+            .collect();
+        assert_eq!(got, (0..37).map(|x| (x * 2, x)).collect::<Vec<_>>());
+        let got: Vec<(u32, u32)> = long
+            .par_iter()
+            .copied()
+            .zip(&short)
+            .map(|(a, b)| (a, *b))
+            .collect();
+        assert_eq!(got, (0..37).map(|x| (x, x)).collect::<Vec<_>>());
+        let got: Vec<(u32, &u32)> = long.par_iter().cloned().zip(&short).collect();
+        assert_eq!(got.len(), 37);
+        let got: Vec<((usize, &u32), &u32)> = long.par_iter().enumerate().zip(&short).collect();
+        assert_eq!(got.last(), Some(&((36, &36), &36)));
+        // Chunks: 1000 items in chunks of 7 is 143 chunks; keep 10.
+        let got: Vec<(&[u32], u32)> = long.par_chunks(7).zip(0..10u32).collect();
+        assert_eq!(got.len(), 10);
+        assert_eq!(got[9].0, &long[63..70]);
+        let mut target = long.clone();
+        target
+            .par_chunks_mut(7)
+            .zip(0..3u32)
+            .for_each(|(chunk, i)| chunk.fill(i + 5000));
+        assert!(target[..21].iter().all(|&x| x >= 5000));
+        assert_eq!(&target[21..], &long[21..]);
+        // Shorter side first, and zip of zips.
+        let got: Vec<((u32, u32), u32)> = short
+            .par_iter()
+            .copied()
+            .zip(long.par_iter().copied())
+            .zip(0..5u32)
+            .collect();
+        assert_eq!(got, (0..5).map(|x| ((x, x), x)).collect::<Vec<_>>());
+    });
+}
+
+#[test]
+fn min_and_max_by_key_call_the_key_once_per_item() {
+    let pool = pool();
+    let values: Vec<u64> = (0..scaled(100_000, 500) as u64).collect();
+    let calls = AtomicUsize::new(0);
+    let key = |x: &&u64| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        (**x).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    };
+    let expected_min = values.iter().min_by_key(|x| key(x)).copied();
+    let expected_max = values.iter().max_by_key(|x| key(x)).copied();
+    calls.store(0, Ordering::Relaxed);
+    pool.install(|| {
+        let key_of = |x: &u64| x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let min = values.par_iter().min_by_key(key).copied();
+        assert_eq!(min.map(|x| key_of(&x)), expected_min.map(|x| key_of(&x)));
+        assert_eq!(calls.swap(0, Ordering::Relaxed), values.len());
+        let max = values.par_iter().max_by_key(key).copied();
+        assert_eq!(max.map(|x| key_of(&x)), expected_max.map(|x| key_of(&x)));
+        assert_eq!(calls.swap(0, Ordering::Relaxed), values.len());
+
+        let floats: Vec<f64> = values
+            .iter()
+            .map(|&x| (f64::from(u32::try_from(x).unwrap()) - 300.5).abs())
+            .collect();
+        assert_eq!(floats.par_iter().min_by(|a, b| a.total_cmp(b)), Some(&0.5));
+        let largest = floats.iter().copied().fold(f64::MIN, f64::max);
+        assert_eq!(
+            floats.par_iter().max_by(|a, b| a.total_cmp(b)),
+            Some(&largest)
+        );
+        let empty: [f64; 0] = [];
+        assert_eq!(empty.par_iter().min_by(|a, b| a.total_cmp(b)), None);
+    });
+}
+
+#[test]
+fn with_min_len_keeps_small_inputs_on_the_calling_thread() {
+    let pool = pool();
+    let values: Vec<u64> = (0..scaled(10_000, 300) as u64).collect();
+    let me = std::thread::current().id();
+    pool.install(|| {
+        // Every item on the calling thread: the whole input is one piece.
+        let other_threads = AtomicUsize::new(0);
+        let sum: u64 = values
+            .par_iter()
+            .with_min_len(values.len())
+            .map(|&x| {
+                if std::thread::current().id() != me {
+                    other_threads.fetch_add(1, Ordering::Relaxed);
+                }
+                x
+            })
+            .sum();
+        assert_eq!(sum, values.iter().sum::<u64>());
+        assert_eq!(other_threads.into_inner(), 0);
+
+        // With pieces of at least a third of the input, at most three
+        // threads take part.
+        let min = values.len().div_ceil(3);
+        let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        for _ in 0..20 {
+            values.par_iter().with_min_len(min).for_each(|_| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+            });
+        }
+        assert!(threads.into_inner().unwrap().len() <= 3);
+
+        // Results are unchanged through adapters, zip and collect.
+        let doubled: Vec<u64> = values.par_iter().with_min_len(97).map(|x| x * 2).collect();
+        assert_eq!(doubled, values.iter().map(|x| x * 2).collect::<Vec<_>>());
+        let evens = values
+            .par_iter()
+            .copied()
+            .with_min_len(1000)
+            .filter(|x| x % 2 == 0)
+            .count();
+        assert_eq!(evens, values.len().div_ceil(2));
+        let dot: u64 = values
+            .par_iter()
+            .with_min_len(500)
+            .zip(&values)
+            .map(|(a, b)| a * b)
+            .sum();
+        assert_eq!(dot, values.iter().map(|x| x * x).sum::<u64>());
+        assert_eq!(
+            values
+                .par_iter()
+                .with_min_len(64)
+                .position_first(|&x| x == 777),
+            values.iter().position(|&x| x == 777)
+        );
+        // `0` behaves like `1`.
+        assert_eq!(values.par_iter().with_min_len(0).count(), values.len());
+    });
+}
+
+#[test]
+fn map_init_for_each_init_and_fold() {
+    let pool = pool();
+    let values: Vec<u64> = (0..scaled(100_000, 500) as u64).collect();
+    pool.install(|| {
+        // map_init: per-piece state, results in order, init called at
+        // least once and far fewer times than there are items.
+        let inits = AtomicUsize::new(0);
+        let tagged: Vec<(u64, u64)> = values
+            .par_iter()
+            .map_init(
+                || {
+                    inits.fetch_add(1, Ordering::Relaxed);
+                    0u64
+                },
+                |seen, &x| {
+                    *seen += 1;
+                    (x, *seen)
+                },
+            )
+            .collect();
+        assert_eq!(tagged.iter().map(|t| t.0).collect::<Vec<_>>(), values);
+        assert!(tagged.iter().all(|t| t.1 >= 1));
+        let inits = inits.into_inner();
+        assert!(
+            inits >= 1 && (cfg!(miri) || inits < values.len() / 10),
+            "{inits} inits"
+        );
+
+        // for_each_init visits every item once.
+        let hits: Vec<AtomicUsize> = values.iter().map(|_| AtomicUsize::new(0)).collect();
+        values
+            .par_iter()
+            .for_each_init(Vec::<u64>::new, |scratch, &x| {
+                scratch.push(x);
+                hits[usize::try_from(x).unwrap()].fetch_add(1, Ordering::Relaxed);
+            });
+        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+
+        // fold then reduce, sum and collect.
+        let expected: u64 = values.iter().sum();
+        let folded = values.par_iter().fold(|| 0u64, |acc, &x| acc + x);
+        assert_eq!(folded.reduce(|| 0, |a, b| a + b), expected);
+        let sum: u64 = values.par_iter().fold(|| 0u64, |acc, &x| acc + x).sum();
+        assert_eq!(sum, expected);
+        let partials: Vec<Vec<u64>> = values
+            .par_iter()
+            .filter(|&&x| x % 7 == 0)
+            .fold(Vec::new, |mut acc, &x| {
+                acc.push(x);
+                acc
+            })
+            .collect();
+        let flat: Vec<u64> = partials.into_iter().flatten().collect();
+        assert_eq!(
+            flat,
+            values
+                .iter()
+                .copied()
+                .filter(|x| x % 7 == 0)
+                .collect::<Vec<_>>()
+        );
+        let empty: [u64; 0] = [];
+        assert_eq!(empty.par_iter().fold(|| 1u64, |a, _| a).count(), 0);
+    });
+}
+
+#[test]
+fn fallible_consumers_stop_on_the_first_error() {
+    let pool = pool();
+    let n = scaled(1_000_000, 2000);
+    pool.install(|| {
+        // try_for_each: Ok when nothing fails, an error and an early stop
+        // when something does.
+        let visited = AtomicUsize::new(0);
+        let ok = (0..n).into_par_iter().try_for_each(|_| {
+            visited.fetch_add(1, Ordering::Relaxed);
+            Ok::<(), usize>(())
+        });
+        assert_eq!(ok, Ok(()));
+        assert_eq!(visited.swap(0, Ordering::Relaxed), n);
+        let failed = (0..n).into_par_iter().try_for_each(|i| {
+            visited.fetch_add(1, Ordering::Relaxed);
+            if i % (n / 4) == 7 { Err(i) } else { Ok(()) }
+        });
+        assert!(matches!(failed, Err(i) if i % (n / 4) == 7));
+        if !cfg!(miri) {
+            assert!(
+                visited.into_inner() < n / 2,
+                "try_for_each did not stop early"
+            );
+        }
+
+        // try_reduce: errors from items and from `op`.
+        let sum = (0..n as u64)
+            .into_par_iter()
+            .map(Ok::<u64, String>)
+            .try_reduce(|| 0, |a, b| Ok(a + b));
+        assert_eq!(sum, Ok((0..n as u64).sum()));
+        let bad = (0..n)
+            .into_par_iter()
+            .map(|i| if i == n / 3 { Err(i) } else { Ok(i) })
+            .try_reduce(|| 0, |a, b| Ok(a.max(b)));
+        assert_eq!(bad, Err(n / 3));
+        let overflow = (0..n as u64)
+            .into_par_iter()
+            .map(Ok::<u64, &str>)
+            .try_reduce(
+                || 0,
+                |a, b| {
+                    if a + b > 1000 {
+                        Err("too big")
+                    } else {
+                        Ok(a + b)
+                    }
+                },
+            );
+        assert_eq!(overflow, Err("too big"));
+        let empty: Result<u64, ()> = (0..0u64)
+            .into_par_iter()
+            .map(Ok)
+            .try_reduce(|| 5, |a, b| Ok(a + b));
+        assert_eq!(empty, Ok(5));
+
+        // find_map_any / find_map_first.
+        let first = (0..n)
+            .into_par_iter()
+            .find_map_first(|i| (i % 1000 == 999).then_some(i * 2));
+        assert_eq!(first, Some(999 * 2));
+        let any = (0..n)
+            .into_par_iter()
+            .find_map_any(|i| (i % 1000 == 999).then_some(i));
+        assert!(any.is_some_and(|i| i % 1000 == 999));
+        assert_eq!((0..n).into_par_iter().find_map_any(|_| None::<usize>), None);
+
+        // Collecting into Result and Option keeps order.
+        let all: Result<Vec<usize>, usize> = (0..n).into_par_iter().map(Ok).collect();
+        assert_eq!(all.unwrap(), (0..n).collect::<Vec<_>>());
+        let none_failed: Result<Vec<usize>, usize> = (0..n)
+            .into_par_iter()
+            .map(|i| if i == n - 1 { Err(i) } else { Ok(i) })
+            .collect();
+        assert_eq!(none_failed, Err(n - 1));
+        let some: Option<Vec<usize>> = (0..n).into_par_iter().map(Some).collect();
+        assert_eq!(some.map(|v| v.len()), Some(n));
+        let none: Option<Vec<usize>> = (0..n)
+            .into_par_iter()
+            .map(|i| (i != 5).then_some(i))
+            .collect();
+        assert_eq!(none, None);
+    });
+}
+
+#[test]
+fn fallible_consumers_drop_owned_items_exactly_once() {
+    let pool = pool();
+    let n = scaled(3000, 130);
+    let live = Arc::new(AtomicUsize::new(0));
+    pool.install(|| {
+        let failed = Tracked::many(n, &live).into_par_iter().try_for_each(|t| {
+            if t.value == n / 2 {
+                Err(t.value)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(failed, Err(n / 2));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        let failed = Tracked::many(n, &live)
+            .into_par_iter()
+            .map(|t| {
+                if t.value == n / 3 {
+                    Err(t.value)
+                } else {
+                    Ok(t.value)
+                }
+            })
+            .try_reduce(|| 0, |a, b| Ok(a + b));
+        assert_eq!(failed, Err(n / 3));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        let collected: Result<Vec<Tracked>, usize> = Tracked::many(n, &live)
+            .into_par_iter()
+            .map(|t| {
+                if t.value == n / 4 {
+                    Err(t.value)
+                } else {
+                    Ok(t)
+                }
+            })
+            .collect();
+        assert_eq!(collected.map(|v| v.len()), Err(n / 4));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        let collected: Result<Vec<Tracked>, usize> =
+            Tracked::many(n, &live).into_par_iter().map(Ok).collect();
+        assert_eq!(collected.as_ref().map(Vec::len), Ok(n));
+        drop(collected);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn take_skip_and_step_by_match_sequential() {
+    let pool = pool();
+    let n = scaled(10_000, 300);
+    let values: Vec<usize> = (0..n).collect();
+    pool.install(|| {
+        for k in [0, 1, 2, 7, n / 3, n - 1, n, n + 5] {
+            let got: Vec<usize> = values.par_iter().copied().take(k).collect();
+            assert_eq!(
+                got,
+                values.iter().copied().take(k).collect::<Vec<_>>(),
+                "take {k}"
+            );
+            let got: Vec<usize> = values.par_iter().copied().skip(k).collect();
+            assert_eq!(
+                got,
+                values.iter().copied().skip(k).collect::<Vec<_>>(),
+                "skip {k}"
+            );
+            let got: Vec<(usize, usize)> = values.par_iter().copied().skip(k).enumerate().collect();
+            assert_eq!(
+                got,
+                values
+                    .iter()
+                    .copied()
+                    .skip(k)
+                    .enumerate()
+                    .collect::<Vec<_>>()
+            );
+            let got: Vec<(usize, usize)> = values.par_iter().copied().enumerate().skip(k).collect();
+            assert_eq!(
+                got,
+                values
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .skip(k)
+                    .collect::<Vec<_>>()
+            );
+        }
+        for step in [1, 2, 3, 64, n - 1, n, n + 1] {
+            let got: Vec<usize> = values.par_iter().copied().step_by(step).collect();
+            assert_eq!(
+                got,
+                values.iter().copied().step_by(step).collect::<Vec<_>>(),
+                "step {step}"
+            );
+            let sum: usize = (0..n).into_par_iter().step_by(step).sum();
+            assert_eq!(sum, (0..n).step_by(step).sum::<usize>());
+        }
+        // Combined, and zipped (which truncates through every adapter).
+        let got: Vec<usize> = values
+            .par_iter()
+            .copied()
+            .skip(5)
+            .step_by(3)
+            .take(40)
+            .collect();
+        assert_eq!(
+            got,
+            values
+                .iter()
+                .copied()
+                .skip(5)
+                .step_by(3)
+                .take(40)
+                .collect::<Vec<_>>()
+        );
+        let got: Vec<(usize, usize)> = values
+            .par_iter()
+            .copied()
+            .step_by(7)
+            .zip(values.par_iter().copied().skip(11))
+            .zip(0..25usize)
+            .map(|(pair, _)| pair)
+            .collect();
+        let expected: Vec<(usize, usize)> = values
+            .iter()
+            .copied()
+            .step_by(7)
+            .zip(values.iter().copied().skip(11))
+            .take(25)
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            values.par_iter().skip(10).position_first(|&x| x == 30),
+            Some(20)
+        );
+    });
+}
+
+#[test]
+fn index_adapters_drop_owned_items_exactly_once() {
+    let pool = pool();
+    let n = scaled(3000, 130);
+    let live = Arc::new(AtomicUsize::new(0));
+    pool.install(|| {
+        let kept: Vec<Tracked> = Tracked::many(n, &live)
+            .into_par_iter()
+            .skip(10)
+            .step_by(3)
+            .take(30)
+            .collect();
+        assert_eq!(kept.len(), 30);
+        assert_eq!(kept[1].value, 13);
+        assert_eq!(live.load(Ordering::Relaxed), 30);
+        drop(kept);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        // Never driven.
+        drop(Tracked::many(n, &live).into_par_iter().skip(7));
+        drop(
+            Tracked::many(n, &live)
+                .into_par_iter()
+                .take(7)
+                .map(|t| t.value),
+        );
+        drop(Tracked::many(n, &live).into_par_iter().step_by(2));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        // Skipping everything, then early exit.
+        assert_eq!(
+            Tracked::many(n, &live).into_par_iter().skip(n + 1).count(),
+            0
+        );
+        let found = Tracked::many(n, &live)
+            .into_par_iter()
+            .skip(3)
+            .find_first(|t| t.value == 100);
+        assert_eq!(found.map(|t| t.value), Some(100));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn windows_exact_chunks_and_inclusive_ranges() {
+    let pool = pool();
+    let n = scaled(5000, 200);
+    let values: Vec<u32> = (0..u32::try_from(n).unwrap()).collect();
+    pool.install(|| {
+        for size in [1, 2, 3, 100, n - 1, n, n + 1] {
+            let got: Vec<&[u32]> = values.par_windows(size).collect();
+            assert_eq!(
+                got,
+                values.windows(size).collect::<Vec<_>>(),
+                "windows {size}"
+            );
+            let got: Vec<&[u32]> = values.par_windows(size).take(3).collect();
+            assert_eq!(got, values.windows(size).take(3).collect::<Vec<_>>());
+            let got: Vec<&[u32]> = values.par_chunks_exact(size).collect();
+            assert_eq!(
+                got,
+                values.chunks_exact(size).collect::<Vec<_>>(),
+                "chunks_exact {size}"
+            );
+        }
+        let mut target = values.clone();
+        target.par_chunks_exact_mut(3).for_each(|c| c.fill(0));
+        let rest = values.len() % 3;
+        assert!(target[..values.len() - rest].iter().all(|&x| x == 0));
+        assert_eq!(
+            &target[values.len() - rest..],
+            &values[values.len() - rest..]
+        );
+
+        assert_eq!((0..=255u8).into_par_iter().count(), 256);
+        assert_eq!(
+            (-128..=127i8).into_par_iter().map(i32::from).sum::<i32>(),
+            -128
+        );
+        assert_eq!((5..=5u64).into_par_iter().collect::<Vec<_>>(), [5]);
+        #[allow(clippy::reversed_empty_ranges)]
+        let empty = (6..=5u64).into_par_iter().count();
+        assert_eq!(empty, 0);
+        let big = u128::MAX - 10;
+        assert_eq!((big..=u128::MAX).into_par_iter().count(), 11);
+        assert_eq!((big..u128::MAX).into_par_iter().max(), Some(u128::MAX - 1));
+        assert_eq!((-3..3i128).into_par_iter().sum::<i128>(), -3);
+        assert_eq!(
+            (1..=n as u64).into_par_iter().sum::<u64>(),
+            (1..=n as u64).sum()
+        );
+    });
+}
+
+#[test]
+fn collect_into_other_collections_extend_unzip_and_partition() {
+    use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+
+    let pool = pool();
+    let n = scaled(10_000, 300);
+    pool.install(|| {
+        let map: HashMap<usize, usize> = (0..n).into_par_iter().map(|i| (i % 100, i)).collect();
+        // Later pairs win, as with sequential collect.
+        let expected: HashMap<usize, usize> = (0..n).map(|i| (i % 100, i)).collect();
+        assert_eq!(map, expected);
+        let set: HashSet<usize> = (0..n).into_par_iter().map(|i| i % 7).collect();
+        assert_eq!(set.len(), 7);
+        let tree: BTreeMap<usize, usize> = (0..n).into_par_iter().map(|i| (i, i * 2)).collect();
+        assert_eq!(tree.len(), n);
+        let tree_set: BTreeSet<usize> = (0..n).into_par_iter().filter(|i| i % 3 == 0).collect();
+        assert_eq!(tree_set.first(), Some(&0));
+        let heap: BinaryHeap<usize> = (0..n).into_par_iter().collect();
+        assert_eq!(heap.peek(), Some(&(n - 1)));
+        let deque: VecDeque<usize> = (0..n).into_par_iter().collect();
+        assert!(deque.iter().copied().eq(0..n));
+        let boxed: Box<[usize]> = (0..n).into_par_iter().collect();
+        assert_eq!(boxed.len(), n);
+
+        let words = ["par", "allel", " ", "strings"];
+        let joined: String = words.par_iter().copied().collect();
+        assert_eq!(joined, "parallel strings");
+        let owned: String = words.par_iter().map(|w| w.to_uppercase()).collect();
+        assert_eq!(owned, "PARALLEL STRINGS");
+        let chars: String = joined
+            .chars()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .filter(|c| *c != 'l')
+            .collect();
+        assert_eq!(chars, "parae strings");
+
+        // par_extend, exact and filtered.
+        let mut target = vec![usize::MAX; 3];
+        target.par_extend((0..n).into_par_iter());
+        target.par_extend((0..n).into_par_iter().filter(|i| i % 2 == 1));
+        let mut expected = vec![usize::MAX; 3];
+        expected.extend(0..n);
+        expected.extend((0..n).filter(|i| i % 2 == 1));
+        assert_eq!(target, expected);
+
+        let (left, right): (Vec<usize>, VecDeque<String>) =
+            (0..n).into_par_iter().map(|i| (i, i.to_string())).unzip();
+        assert_eq!(left, (0..n).collect::<Vec<_>>());
+        assert_eq!(
+            right.back().map(String::as_str),
+            Some((n - 1).to_string().as_str())
+        );
+        let (even, odd): (Vec<usize>, Vec<usize>) =
+            (0..n).into_par_iter().partition(|i| i % 2 == 0);
+        assert_eq!(even, (0..n).filter(|i| i % 2 == 0).collect::<Vec<_>>());
+        assert_eq!(odd, (0..n).filter(|i| i % 2 == 1).collect::<Vec<_>>());
+    });
+}
+
+#[test]
 fn owned_items_are_moved_or_dropped_exactly_once() {
     let pool = pool();
     let n = scaled(3000, 130);
@@ -487,4 +1076,60 @@ fn runs_on_the_global_pool_by_default() {
         values.par_iter().position_first(|&v| v == n - 1),
         Some(n - 1)
     );
+}
+
+#[test]
+fn parallel_sorts_match_sequential() {
+    let pool = pool();
+    let n = scaled(300_000, 400);
+    let scrambled: Vec<(u32, u32)> = (0..n)
+        .map(|i| {
+            let i = u32::try_from(i).unwrap();
+            // Many equal keys, to check stability.
+            ((i.wrapping_mul(2_654_435_761) >> 7) % 1000, i)
+        })
+        .collect();
+    pool.install(|| {
+        let mut stable = scrambled.clone();
+        stable.par_sort_by_key(|&(key, _)| key);
+        let mut expected = scrambled.clone();
+        expected.sort_by_key(|&(key, _)| key);
+        assert_eq!(
+            stable, expected,
+            "stable sort must keep equal keys in order"
+        );
+
+        let mut unstable = scrambled.clone();
+        unstable.par_sort_unstable();
+        let mut expected = scrambled.clone();
+        expected.sort_unstable();
+        assert_eq!(unstable, expected);
+
+        let mut by_key = scrambled.clone();
+        by_key.par_sort_unstable_by_key(|&(key, _)| std::cmp::Reverse(key));
+        assert!(by_key.windows(2).all(|w| w[0].0 >= w[1].0));
+
+        for len in [0u64, 1, 2, 3, 8191, 8192, 8193, 20_001] {
+            let mut values: Vec<u64> = (0..len).rev().map(|x| x % 97).collect();
+            let mut sorted = values.clone();
+            sorted.sort_unstable();
+            let mut other = values.clone();
+            values.par_sort();
+            other.par_sort_unstable();
+            assert_eq!(values, sorted, "len {len}");
+            assert_eq!(other, sorted, "len {len}");
+        }
+    });
+    // Strings, on a one-thread pool and on the global pool.
+    let mut words: Vec<String> = (0..scaled(20_000, 100))
+        .map(|i| format!("w{}", i * 7919 % 10_007))
+        .collect();
+    let mut expected = words.clone();
+    expected.sort();
+    let one = ThreadPool::builder().num_threads(1).build().unwrap();
+    let mut copy = words.clone();
+    one.install(|| copy.par_sort());
+    assert_eq!(copy, expected);
+    words.par_sort();
+    assert_eq!(words, expected);
 }

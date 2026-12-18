@@ -10,7 +10,7 @@ use core::ptr::NonNull;
 use core::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use super::{IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
 
 /// `par_iter()` for anything whose shared reference converts into a
 /// parallel iterator: slices, `Vec`s, arrays.
@@ -76,6 +76,37 @@ pub trait ParallelSlice<T: Sync> {
     ///
     /// Panics if `chunk_size` is 0.
     fn par_chunks(&self, chunk_size: usize) -> Chunks<'_, T>;
+
+    /// Returns a parallel iterator over chunks of exactly `chunk_size`
+    /// items. The last `len % chunk_size` items are left out; get them
+    /// with `slice.chunks_exact(n).remainder()`.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let sums: Vec<i32> = [1, 2, 3, 4, 5].par_chunks_exact(2).map(|c| c[0] + c[1]).collect();
+    /// assert_eq!(sums, [3, 7]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `chunk_size` is 0.
+    fn par_chunks_exact(&self, chunk_size: usize) -> Chunks<'_, T>;
+
+    /// Returns a parallel iterator over all overlapping windows of `size`
+    /// items, like [`slice::windows`].
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let rising = [1, 3, 2, 5, 8].par_windows(2).filter(|w| w[0] < w[1]).count();
+    /// assert_eq!(rising, 3);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size` is 0.
+    fn par_windows(&self, size: usize) -> Windows<'_, T>;
 }
 
 impl<T: Sync> ParallelSlice<T> for [T] {
@@ -85,6 +116,19 @@ impl<T: Sync> ParallelSlice<T> for [T] {
             slice: self,
             chunk_size,
         }
+    }
+
+    fn par_chunks_exact(&self, chunk_size: usize) -> Chunks<'_, T> {
+        assert!(chunk_size != 0, "chunk_size must not be zero");
+        Chunks {
+            slice: &self[..self.len() - self.len() % chunk_size],
+            chunk_size,
+        }
+    }
+
+    fn par_windows(&self, size: usize) -> Windows<'_, T> {
+        assert!(size != 0, "window size must not be zero");
+        Windows { slice: self, size }
     }
 }
 
@@ -105,6 +149,93 @@ pub trait ParallelSliceMut<T: Send> {
     ///
     /// Panics if `chunk_size` is 0.
     fn par_chunks_mut(&mut self, chunk_size: usize) -> ChunksMut<'_, T>;
+
+    /// Returns a parallel iterator over mutable chunks of exactly
+    /// `chunk_size` items. The last `len % chunk_size` items are left out.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut values = [1, 2, 3, 4, 5];
+    /// values.par_chunks_exact_mut(2).for_each(|pair| pair.swap(0, 1));
+    /// assert_eq!(values, [2, 1, 4, 3, 5]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `chunk_size` is 0.
+    fn par_chunks_exact_mut(&mut self, chunk_size: usize) -> ChunksMut<'_, T>;
+
+    /// Sorts the slice in parallel, keeping equal items in their order.
+    ///
+    /// Like [`slice::sort`], this allocates a buffer. Blocks are sorted in
+    /// parallel and then merged pairwise.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut values: Vec<u32> = (0..100_000).rev().collect();
+    /// values.par_sort();
+    /// assert!(values.is_sorted());
+    /// ```
+    fn par_sort(&mut self)
+    where
+        T: Ord,
+    {
+        self.par_sort_by(T::cmp);
+    }
+
+    /// Sorts the slice in parallel with a comparator, keeping equal items
+    /// in their order. See [`par_sort`](Self::par_sort).
+    fn par_sort_by<F>(&mut self, compare: F)
+    where
+        F: Fn(&T, &T) -> core::cmp::Ordering + Sync;
+
+    /// Sorts the slice in parallel by a key, keeping equal items in their
+    /// order. `key` is called about twice per comparison.
+    fn par_sort_by_key<K, F>(&mut self, key: F)
+    where
+        K: Ord,
+        F: Fn(&T) -> K + Sync,
+    {
+        self.par_sort_by(|a, b| key(a).cmp(&key(b)));
+    }
+
+    /// Sorts the slice in parallel without keeping equal items in order.
+    ///
+    /// Allocation-free: the slice is split at its median and both halves
+    /// are sorted with `join`, down to blocks sorted with
+    /// [`slice::sort_unstable`].
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut values: Vec<u64> = (0..100_000u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+    /// values.par_sort_unstable();
+    /// assert!(values.is_sorted());
+    /// ```
+    fn par_sort_unstable(&mut self)
+    where
+        T: Ord,
+    {
+        self.par_sort_unstable_by(T::cmp);
+    }
+
+    /// Sorts the slice in parallel with a comparator, without keeping
+    /// equal items in order. See [`par_sort_unstable`](Self::par_sort_unstable).
+    fn par_sort_unstable_by<F>(&mut self, compare: F)
+    where
+        F: Fn(&T, &T) -> core::cmp::Ordering + Sync;
+
+    /// Sorts the slice in parallel by a key, without keeping equal items in
+    /// order. `key` is called about twice per comparison.
+    fn par_sort_unstable_by_key<K, F>(&mut self, key: F)
+    where
+        K: Ord,
+        F: Fn(&T) -> K + Sync,
+    {
+        self.par_sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+    }
 }
 
 impl<T: Send> ParallelSliceMut<T> for [T] {
@@ -114,6 +245,29 @@ impl<T: Send> ParallelSliceMut<T> for [T] {
             slice: RawSliceMut::new(self),
             chunk_size,
         }
+    }
+
+    fn par_chunks_exact_mut(&mut self, chunk_size: usize) -> ChunksMut<'_, T> {
+        assert!(chunk_size != 0, "chunk_size must not be zero");
+        let exact = self.len() - self.len() % chunk_size;
+        ChunksMut {
+            slice: RawSliceMut::new(&mut self[..exact]),
+            chunk_size,
+        }
+    }
+
+    fn par_sort_by<F>(&mut self, compare: F)
+    where
+        F: Fn(&T, &T) -> core::cmp::Ordering + Sync,
+    {
+        super::sort::stable(self, &compare);
+    }
+
+    fn par_sort_unstable_by<F>(&mut self, compare: F)
+    where
+        F: Fn(&T, &T) -> core::cmp::Ordering + Sync,
+    {
+        super::sort::unstable(self, &compare);
     }
 }
 
@@ -134,17 +288,17 @@ impl<'a, T: Sync> ParallelIterator for Iter<'a, T> {
     type Item = &'a T;
     const EXACT: bool = true;
 
-    fn base_len(&self) -> usize {
+    fn base_len(&self, _: Internal) -> usize {
         self.slice.len()
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = &'a T> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a T> {
         self.slice[range].iter()
     }
 }
 
 impl<T: Sync> IndexedParallelIterator for Iter<'_, T> {
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, _: Internal, len: usize) {
         self.slice = &self.slice[..len.min(self.slice.len())];
     }
 }
@@ -228,11 +382,11 @@ impl<'a, T: Send> ParallelIterator for IterMut<'a, T> {
     type Item = &'a mut T;
     const EXACT: bool = true;
 
-    fn base_len(&self) -> usize {
+    fn base_len(&self, _: Internal) -> usize {
         self.slice.len
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = &'a mut T> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a mut T> {
         // SAFETY: our caller requests every index at most once and within
         // bounds, so the ranges are in bounds and disjoint.
         unsafe { self.slice.part(range) }.iter_mut()
@@ -240,7 +394,7 @@ impl<'a, T: Send> ParallelIterator for IterMut<'a, T> {
 }
 
 impl<T: Send> IndexedParallelIterator for IterMut<'_, T> {
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, _: Internal, len: usize) {
         self.slice.len = len.min(self.slice.len);
     }
 }
@@ -305,18 +459,63 @@ impl<'a, T: Sync> ParallelIterator for Chunks<'a, T> {
     type Item = &'a [T];
     const EXACT: bool = true;
 
-    fn base_len(&self) -> usize {
+    fn base_len(&self, _: Internal) -> usize {
         self.slice.len().div_ceil(self.chunk_size)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = &'a [T]> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a [T]> {
         self.slice[chunk_items(&range, self.chunk_size, self.slice.len())].chunks(self.chunk_size)
     }
 }
 
 impl<T: Sync> IndexedParallelIterator for Chunks<'_, T> {
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, _: Internal, len: usize) {
         self.slice = &self.slice[chunk_items(&(0..len), self.chunk_size, self.slice.len())];
+    }
+}
+
+/// Parallel iterator over overlapping windows of a slice. See
+/// [`ParallelSlice::par_windows`].
+#[derive(Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct Windows<'a, T> {
+    slice: &'a [T],
+    size: usize,
+}
+
+impl<T> Clone for Windows<'_, T> {
+    fn clone(&self) -> Self {
+        Self {
+            slice: self.slice,
+            size: self.size,
+        }
+    }
+}
+
+impl<'a, T: Sync> ParallelIterator for Windows<'a, T> {
+    type Item = &'a [T];
+    const EXACT: bool = true;
+
+    fn base_len(&self, _: Internal) -> usize {
+        (self.slice.len() + 1).saturating_sub(self.size)
+    }
+
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a [T]> {
+        // Windows `range` cover items `range.start..range.end + size - 1`.
+        let items = if range.is_empty() {
+            &self.slice[..0]
+        } else {
+            &self.slice[range.start..range.end + self.size - 1]
+        };
+        items.windows(self.size)
+    }
+}
+
+impl<T: Sync> IndexedParallelIterator for Windows<'_, T> {
+    fn truncate(&mut self, _: Internal, len: usize) {
+        if len < self.base_len(Internal) {
+            self.slice = &self.slice[..len + self.size - 1];
+        }
     }
 }
 
@@ -333,11 +532,11 @@ impl<'a, T: Send> ParallelIterator for ChunksMut<'a, T> {
     type Item = &'a mut [T];
     const EXACT: bool = true;
 
-    fn base_len(&self) -> usize {
+    fn base_len(&self, _: Internal) -> usize {
         self.slice.len.div_ceil(self.chunk_size)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = &'a mut [T]> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a mut [T]> {
         let items = chunk_items(&range, self.chunk_size, self.slice.len);
         // SAFETY: our caller requests every chunk index at most once and
         // within bounds; distinct chunk indices cover disjoint item ranges
@@ -347,7 +546,7 @@ impl<'a, T: Send> ParallelIterator for ChunksMut<'a, T> {
 }
 
 impl<T: Send> IndexedParallelIterator for ChunksMut<'_, T> {
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, _: Internal, len: usize) {
         self.slice.len = chunk_items(&(0..len), self.chunk_size, self.slice.len).end;
     }
 }
@@ -388,11 +587,11 @@ impl<T: Send> ParallelIterator for IntoIter<T> {
     type Item = T;
     const EXACT: bool = true;
 
-    fn base_len(&self) -> usize {
+    fn base_len(&self, _: Internal) -> usize {
         self.len
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = T> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
         debug_assert!(range.start <= range.end && range.end <= self.len);
         // Relaxed: only read by `drop`, which has exclusive access.
         self.started.store(true, Ordering::Relaxed);
@@ -405,7 +604,7 @@ impl<T: Send> ParallelIterator for IntoIter<T> {
 }
 
 impl<T: Send> IndexedParallelIterator for IntoIter<T> {
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, _: Internal, len: usize) {
         if len >= self.len {
             return;
         }
@@ -509,22 +708,28 @@ macro_rules! range_iter {
             type Item = $int;
             const EXACT: bool = true;
 
-            fn base_len(&self) -> usize {
+            fn base_len(&self, _: Internal) -> usize {
                 self.len
             }
 
             // The offsets are below `len`, which was computed from a range
             // of this integer type, so the casts and additions are exact.
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_lossless)]
-            unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = $int> {
-                let start = self.start.wrapping_add(range.start as $int);
-                let end = self.start.wrapping_add(range.end as $int);
-                start..end
+            unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = $int> {
+                // Inclusive, because an inclusive range that ends at the
+                // type's maximum has no exclusive end.
+                if range.is_empty() {
+                    #[allow(clippy::reversed_empty_ranges)]
+                    return 1..=0;
+                }
+                let first = self.start.wrapping_add(range.start as $int);
+                let last = self.start.wrapping_add((range.end - 1) as $int);
+                first..=last
             }
         }
 
         impl IndexedParallelIterator for RangeIter<$int> {
-            fn truncate(&mut self, len: usize) {
+            fn truncate(&mut self, _: Internal, len: usize) {
                 self.len = len.min(self.len);
             }
         }
@@ -546,7 +751,27 @@ macro_rules! range_iter {
                 RangeIter { start: self.start, len }
             }
         }
+
+        impl IntoParallelIterator for core::ops::RangeInclusive<$int> {
+            type Iter = RangeIter<$int>;
+            type Item = $int;
+
+            fn into_par_iter(self) -> RangeIter<$int> {
+                let (start, end) = (*self.start(), *self.end());
+                let len = if self.is_empty() {
+                    0
+                } else {
+                    usize::try_from(end.abs_diff(start))
+                        .ok()
+                        .and_then(|len| len.checked_add(1))
+                        .expect("range is too long for a parallel iterator")
+                };
+                RangeIter { start, len }
+            }
+        }
     )*};
 }
 
-range_iter!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+range_iter!(
+    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
+);

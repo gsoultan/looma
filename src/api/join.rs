@@ -45,10 +45,14 @@ impl ThreadPool {
             // Single-threaded pool or budget, or nested in another pool.
             return (a(), b());
         }
+        let Some(session) = self.registry().try_begin(self) else {
+            // Another thread is running a call on this pool, so every core
+            // is busy: run both here rather than wait. Calls made inside
+            // `a` and `b` still use the pool once it is free.
+            return (a(), b());
+        };
         let job = JoinJob::new(a, b);
-        self.registry()
-            .begin(self)
-            .run(active, &|_| job.run_unclaimed());
+        session.run(active, &|_| job.run_unclaimed());
         job.into_results()
     }
 }

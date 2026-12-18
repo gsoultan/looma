@@ -8,7 +8,7 @@
 
 use std::hint::black_box;
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rayon::prelude::*;
 
 /// Simulated work whose cost grows with `i`, to create load imbalance.
@@ -306,6 +306,27 @@ mod looma_iter {
     pub(super) fn range_sum(len: u64) -> u64 {
         (0..len).into_par_iter().map(|x| x ^ 5).sum()
     }
+
+    pub(super) fn filter_collect(data: &[u64]) -> Vec<u64> {
+        data.par_iter().copied().filter(|&x| x % 3 == 0).collect()
+    }
+
+    pub(super) fn owned_sum(data: Vec<u64>) -> u64 {
+        data.into_par_iter().reduce(|| 0, u64::wrapping_add)
+    }
+
+    pub(super) fn min_by_key(data: &[u64]) -> Option<&u64> {
+        data.par_iter()
+            .min_by_key(|&&x| x.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+
+    pub(super) fn sort_unstable(data: &mut [u64]) {
+        data.par_sort_unstable();
+    }
+
+    pub(super) fn sort(data: &mut [u64]) {
+        data.par_sort();
+    }
 }
 
 /// The same iterator chains written against both preludes.
@@ -369,6 +390,132 @@ fn iterators(c: &mut Criterion) {
     group.finish();
 }
 
+/// Chains and operations added in 0.3, plus tiny inputs where per-call
+/// overhead dominates.
+fn more_iterators(c: &mut Criterion) {
+    let mut group = c.benchmark_group("par_iter_more");
+    for len in [16usize, 1_000, 1_000_000] {
+        let data: Vec<u64> = (0..len as u64)
+            .map(|x| x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 7)
+            .collect();
+        group.bench_function(BenchmarkId::new("filter_collect/rayon", len), |b| {
+            b.iter(|| {
+                black_box(
+                    data.par_iter()
+                        .copied()
+                        .filter(|&x| x % 3 == 0)
+                        .collect::<Vec<u64>>(),
+                )
+            });
+        });
+        group.bench_function(BenchmarkId::new("filter_collect/looma", len), |b| {
+            b.iter(|| black_box(looma_iter::filter_collect(&data)));
+        });
+        group.bench_function(BenchmarkId::new("owned_sum/rayon", len), |b| {
+            b.iter_batched(
+                || data.clone(),
+                |data| black_box(data.into_par_iter().reduce(|| 0, u64::wrapping_add)),
+                BatchSize::LargeInput,
+            );
+        });
+        group.bench_function(BenchmarkId::new("owned_sum/looma", len), |b| {
+            b.iter_batched(
+                || data.clone(),
+                |data| black_box(looma_iter::owned_sum(data)),
+                BatchSize::LargeInput,
+            );
+        });
+        group.bench_function(BenchmarkId::new("min_by_key/rayon", len), |b| {
+            b.iter(|| {
+                black_box(
+                    data.par_iter()
+                        .min_by_key(|&&x| x.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                )
+            });
+        });
+        group.bench_function(BenchmarkId::new("min_by_key/looma", len), |b| {
+            b.iter(|| black_box(looma_iter::min_by_key(&data)));
+        });
+        group.bench_function(BenchmarkId::new("sort_unstable/rayon", len), |b| {
+            b.iter_batched(
+                || data.clone(),
+                |mut data| {
+                    data.par_sort_unstable();
+                    data
+                },
+                BatchSize::LargeInput,
+            );
+        });
+        group.bench_function(BenchmarkId::new("sort_unstable/looma", len), |b| {
+            b.iter_batched(
+                || data.clone(),
+                |mut data| {
+                    looma_iter::sort_unstable(&mut data);
+                    data
+                },
+                BatchSize::LargeInput,
+            );
+        });
+        group.bench_function(BenchmarkId::new("sort/rayon", len), |b| {
+            b.iter_batched(
+                || data.clone(),
+                |mut data| {
+                    data.par_sort();
+                    data
+                },
+                BatchSize::LargeInput,
+            );
+        });
+        group.bench_function(BenchmarkId::new("sort/looma", len), |b| {
+            b.iter_batched(
+                || data.clone(),
+                |mut data| {
+                    looma_iter::sort(&mut data);
+                    data
+                },
+                BatchSize::LargeInput,
+            );
+        });
+    }
+    group.finish();
+}
+
+/// Several threads each submit their own loop to the same global pool at
+/// once. Before 0.3, looma ran these one after another.
+fn concurrent_submitters(c: &mut Criterion) {
+    let mut group = c.benchmark_group("concurrent_submitters");
+    group.sample_size(20);
+    let data: Vec<u64> = (0..2_000_000u64).collect();
+    for submitters in [2usize, 4] {
+        group.bench_function(BenchmarkId::new("rayon", submitters), |b| {
+            b.iter(|| {
+                std::thread::scope(|s| {
+                    for _ in 0..submitters {
+                        s.spawn(|| black_box(data.par_iter().map(|&x| x ^ 3).sum::<u64>()));
+                    }
+                });
+            });
+        });
+        group.bench_function(BenchmarkId::new("looma", submitters), |b| {
+            b.iter(|| {
+                std::thread::scope(|s| {
+                    for _ in 0..submitters {
+                        s.spawn(|| {
+                            black_box(looma::fold_reduce(
+                                0..data.len(),
+                                || 0u64,
+                                |acc, piece| acc + data[piece].iter().map(|&x| x ^ 3).sum::<u64>(),
+                                |a, b| a + b,
+                            ))
+                        });
+                    }
+                });
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     sum,
@@ -378,6 +525,8 @@ criterion_group!(
     batch,
     join,
     nested,
-    iterators
+    iterators,
+    more_iterators,
+    concurrent_submitters
 );
 criterion_main!(benches);
