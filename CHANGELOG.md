@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
 ### Added
 
 - Parallel sorts on slices: `par_sort`, `par_sort_by`, `par_sort_by_key`
@@ -129,5 +131,7 @@ First release.
 - No heap allocation per parallel call, checked by a counting-allocator
   test; unsafe code checked with Miri, lock-free structures with loom.
 
+[Unreleased]: https://github.com/gsoultan/looma/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/gsoultan/looma/releases/tag/v0.3.0
 [0.2.0]: https://github.com/gsoultan/looma/releases/tag/v0.2.0
 [0.1.0]: https://github.com/gsoultan/looma/releases/tag/v0.1.0
