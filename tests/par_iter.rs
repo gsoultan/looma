@@ -1109,8 +1109,8 @@ fn parallel_sorts_match_sequential() {
         by_key.par_sort_unstable_by_key(|&(key, _)| std::cmp::Reverse(key));
         assert!(by_key.windows(2).all(|w| w[0].0 >= w[1].0));
 
-        for len in [0, 1, 2, 3, 8191, 8192, 8193, 20_001] {
-            let mut values: Vec<u64> = (0..len as u64).rev().map(|x| x % 97).collect();
+        for len in [0u64, 1, 2, 3, 8191, 8192, 8193, 20_001] {
+            let mut values: Vec<u64> = (0..len).rev().map(|x| x % 97).collect();
             let mut sorted = values.clone();
             sorted.sort_unstable();
             let mut other = values.clone();
