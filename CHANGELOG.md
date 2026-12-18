@@ -33,6 +33,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - loom models of the epoch signal's sleep and wake-up handshake and of
   the completion latch; seeded property tests; panic tests for every
   operation.
+- NUMA awareness for pinned pools on Linux (`affinity` feature). The
+  topology is read from `/sys/devices/system/node` when the pool is
+  built. Workers are pinned node by node, also when the kernel numbers
+  CPUs alternately across sockets; a thread that runs out of work steals
+  from its own node first, for loop ranges and nested `join`s alike; and
+  the end of each round is counted per node, so only one arrival per node
+  touches a cache line shared between nodes. Unpinned pools, single-node
+  machines and other systems behave as before.
+- `examples/scaling.rs`, a thread-count scaling report for looma and
+  rayon, and `tests/numa.rs`, which checks worker placement against the
+  kernel's NUMA report.
 
 ### Changed
 
@@ -55,6 +66,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `current_num_threads` was documented as reporting the global pool; it
   reports the current pool, and now says so.
 - A flaky `CancelToken` doctest.
+- `scope` could deadlock when its tasks made parallel calls: a thread
+  waiting in a task's nested `join` (or running a stolen piece of one)
+  could pick up a helper, and that helper, or the other half of its lane
+  on another thread, slept until the scope finished, while the task
+  waited for it to return. On a 14-core Linux VM this hung about one run
+  in five of `tasks_can_use_parallel_calls`. Helpers now sleep only when
+  nothing below them, on their own thread or on the thread that started
+  their lane, waits for them.
 
 ## [0.2.0] - 2026-12-15
 
