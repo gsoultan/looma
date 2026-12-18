@@ -23,9 +23,48 @@
 //! `wait` may return spuriously; every caller re-checks its condition.
 //! None of these functions allocates or panics.
 
+// Under loom the platform calls are compiled but unused.
+#![cfg_attr(all(test, loom), allow(dead_code, unused_imports))]
+
 use std::sync::atomic::AtomicU32;
 
+#[cfg(not(all(test, loom)))]
 pub(crate) use imp::{wait, wake_all, wake_one};
+#[cfg(all(test, loom))]
+pub(crate) use loom_model::{wait, wake_all, wake_one};
+
+/// A model of wait-on-address for loom: one mutex and condition variable
+/// for every address. `wait` checks the value under the mutex, and `wake`
+/// takes the mutex after the caller changed the value, which gives the
+/// same "compare and sleep atomically" guarantee as the kernel. A missing
+/// wake-up leaves the waiter blocked, which loom reports as a deadlock.
+#[cfg(all(test, loom))]
+mod loom_model {
+    use loom::sync::atomic::{AtomicU32, Ordering};
+    use loom::sync::{Condvar, Mutex};
+
+    loom::lazy_static! {
+        static ref LOCK: Mutex<()> = Mutex::new(());
+        static ref WOKEN: Condvar = Condvar::new();
+    }
+
+    pub(crate) fn wait(atomic: &AtomicU32, expected: u32) {
+        let guard = LOCK.lock().unwrap();
+        if atomic.load(Ordering::SeqCst) == expected {
+            drop(WOKEN.wait(guard).unwrap());
+        }
+    }
+
+    pub(crate) fn wake_one(_atomic: &AtomicU32) {
+        // Waking everyone is a legal (spurious) superset of waking one.
+        wake_all(_atomic);
+    }
+
+    pub(crate) fn wake_all(_atomic: &AtomicU32) {
+        let _guard = LOCK.lock().unwrap();
+        WOKEN.notify_all();
+    }
+}
 
 #[cfg(not(any(
     windows,
@@ -333,7 +372,7 @@ mod fallback {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::AtomicU32;
     use std::sync::atomic::Ordering;

@@ -10,12 +10,14 @@ loops, reductions and `join` with lower dispatch latency and less CPU per
 call than a general work-stealing scheduler.
 
 * **Zero allocation per call.** Jobs live on the caller's stack. A
-  counting-allocator test enforces it across every API.
+  counting-allocator test enforces it across every API except the few
+  that must build something (`collect`, the stable `par_sort`) and
+  `scope`, which boxes its tasks.
 * **Fast dispatch.** Starting a parallel call is one atomic increment;
   small and medium loops run 6–9x faster than on rayon.
-* **Parallel iterators.** `par_iter()`, `map`, `filter`, `sum`, `collect`
-  and friends under the same names as rayon; see
-  [MIGRATION.md](MIGRATION.md).
+* **Parallel iterators.** `par_iter()`, `map`, `filter`, `fold`, `sum`,
+  `collect`, `try_for_each`, `par_sort` and friends under the same names
+  as rayon; see [MIGRATION.md](MIGRATION.md).
 * **Early exit and cancellation.** `find_any`, `find_first`, `any`, `all`
   and a `CancelToken` stop every thread as soon as the answer is known.
 * **Less CPU.** Idle threads spin briefly, then sleep on a futex.
@@ -23,6 +25,8 @@ call than a general work-stealing scheduler.
   and core-pinning calls are declared in the crate itself.
 * **Nested parallelism.** Loops, reductions and `join` can be called from
   inside each other and share the pool through work stealing.
+* **Concurrent callers.** Threads that call into a busy pool work on their
+  own call instead of waiting for the pool.
 * **Deterministic reductions.** Bit-identical results for any thread
   count, even for floating-point sums.
 * **Thread budgets.** Cap the threads a region of code may use, without a
@@ -86,7 +90,7 @@ looma = "0.2"
 ```
 
 Optional features: `stats` (live per-thread counters) and `affinity` (pin
-worker threads to cores, or to cores you choose). Requires Rust 1.100 or
+worker threads to cores, or to cores you choose). Requires Rust 1.88 or
 newer.
 
 ## Quick start
@@ -123,6 +127,10 @@ looma::for_each_mut(&mut values, |x| *x = x.mul_add(0.5, 1.0));
 let (a, b) = looma::join(|| 1 + 1, || "two");
 ```
 
+More worked examples (word counts with `fold`, parsing that stops at the
+first error, per-thread scratch buffers, sorts, scopes) are in
+[`examples/recipes.rs`](examples/recipes.rs).
+
 ## API
 
 | Operation | What it does |
@@ -136,31 +144,43 @@ let (a, b) = looma::join(|| 1 + 1, || "two");
 | `map_reduce_deterministic(range, chunk_len, ..)` / `fold_reduce_deterministic(..)` | same, with bit-identical results for any thread count |
 | `join(a, b)` | run two closures in parallel; recursion is parallel at every level |
 | `run_all(&mut [F])` | run a batch of tasks with one wake-up |
+| `scope(\|s\| s.spawn(..))` | spawn tasks of any type that may borrow from the caller; allocates one box per task |
 | `broadcast(f)` | run `f` once on every thread |
 | `with_max_threads(n, f)` | cap the threads used by every call made inside `f` |
 | `for_each_range_cancellable(range, &token, f)` | like `for_each_range`, stops early once `token` is cancelled |
-| `prelude::*` | parallel iterators: `par_iter`, `par_iter_mut`, `into_par_iter`, `par_chunks`, `par_chunks_mut` |
+| `prelude::*` | parallel iterators and sorts: `par_iter`, `par_iter_mut`, `into_par_iter`, `par_chunks`, `par_sort`, ... |
 
 Every free function and iterator uses the current pool: the one whose
 `ThreadPool::install` closure you are in, or a lazily created global pool.
 The same methods exist on `ThreadPool`, which you configure with
-`ThreadPool::builder()` (thread count, spin budget, stack size, and core
-pinning with the `affinity` feature).
+`ThreadPool::builder()` (thread count, spin budget, stack size, thread
+names, start and exit handlers, and core pinning with the `affinity`
+feature).
 
 ### Parallel iterators
 
 | | |
 |---|---|
-| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays and integer ranges; `par_chunks(n)`, `par_chunks_mut(n)` |
-| Adapters | `map`, `filter`, `filter_map`, `copied`, `cloned`, `enumerate`, `zip`, `with_cancel` |
-| Consumers | `for_each`, `reduce`, `sum`, `product`, `count`, `min`, `max`, `min_by_key`, `max_by_key`, `collect`, `collect_into_vec` |
-| Early exit | `find_any`, `find_first`, `any`, `all`, `position_any`, `position_first` |
+| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, and integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`); `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_windows` |
+| Adapters | `map`, `filter`, `filter_map`, `copied`, `cloned`, `enumerate`, `zip`, `take`, `skip`, `step_by`, `map_init`, `fold`, `with_min_len`, `with_cancel` |
+| Consumers | `for_each`, `for_each_init`, `reduce`, `sum`, `product`, `count`, `min`, `max`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `collect`, `collect_into_vec`, `par_extend`, `unzip`, `partition` |
+| Early exit | `find_any`, `find_first`, `find_map_any`, `find_map_first`, `any`, `all`, `position_any`, `position_first`, `try_for_each`, `try_reduce` |
+| Sorting | `par_sort`, `par_sort_by`, `par_sort_by_key`, `par_sort_unstable`, `par_sort_unstable_by`, `par_sort_unstable_by_key` |
 
 Each thread runs its share of the chain as an ordinary sequential
 iterator, so the compiler inlines and vectorizes it like a hand-written
-loop. No consumer allocates except `collect`, which has to build the
-result: once when the length is known, plus one buffer per thread after a
-`filter`. `collect_into_vec` reuses a vector you already have.
+loop. No consumer allocates except the ones that build a result
+(`collect`, `par_extend`, `unzip`, `partition`): once when the length is
+known, plus one buffer per thread after a `filter`. `collect` builds a
+`Vec`, `String`, `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`,
+`VecDeque`, `BinaryHeap` or `Box<[T]>`, and a `Result` or `Option` of
+any of them, which stops at the first error. `collect_into_vec` reuses a
+vector you already have.
+
+Items that are too cheap to split finely can be kept together with
+`with_min_len(n)`, which also keeps a short input on the calling thread.
+`par_sort_unstable` does not allocate; `par_sort` needs a buffer of the
+slice's length, as the standard library's stable sort does.
 
 ### Early exit and cancellation
 
@@ -238,6 +258,21 @@ second pool and no extra threads. Threads outside the budget skip the round.
 looma::with_max_threads(2, || looma::for_each_mut(&mut frame, shade));
 ```
 
+### Scoped tasks
+
+For a few tasks of different types, or tasks discovered as you go,
+`scope` spawns closures that may borrow from the caller. This is the one
+API that allocates per task (each is boxed); for loops and recursive
+splits, `join` and the iterators stay faster.
+
+```rust
+let (mut parsed, mut checked) = (None, false);
+looma::scope(|s| {
+    s.spawn(|_| parsed = Some(parse(&input)));
+    s.spawn(|_| checked = validate(&input));
+});
+```
+
 ### Live stats
 
 With the `stats` feature, each thread keeps cache-padded counters (items
@@ -266,12 +301,14 @@ src/
 │   ├── join.rs       join
 │   ├── batch.rs      run_all
 │   ├── broadcast.rs  broadcast
+│   ├── scope.rs      scope, Scope::spawn
 │   └── cancel.rs     CancelToken, for_each_range_cancellable
 ├── iter/             parallel iterators
 │   ├── mod.rs        traits, consumers, early-exit search
-│   ├── sources.rs    slices, Vec, ranges, chunks
-│   ├── adapters.rs   map, filter, zip, enumerate, with_cancel, ...
-│   └── collect.rs    collect into Vec
+│   ├── sources.rs    slices, Vec, ranges, chunks, windows
+│   ├── adapters.rs   map, filter, zip, take, skip, fold, with_min_len, ...
+│   ├── collect.rs    collect into collections, Result and Option; par_extend
+│   └── sort.rs       par_sort, par_sort_unstable
 ├── pool/             the runtime
 │   ├── mod.rs        ThreadPool, the split/fold dispatch core, nested splitting
 │   ├── builder.rs    ThreadPoolBuilder, BuildError
@@ -298,17 +335,21 @@ src/
 ## Limitations
 
 * **A focused iterator set.** The common sources, adapters and consumers
-  are there, but not all of rayon's: no `flat_map`, `fold`, `chain`,
-  `par_bridge`, `try_*` or `par_sort`. [MIGRATION.md](MIGRATION.md) lists
-  what to write instead.
+  are there, but not all of rayon's: no `flat_map`, `chain`, `rev`,
+  `par_bridge` or `with_max_len`. [MIGRATION.md](MIGRATION.md) lists what
+  to write instead.
 * **Compute only.** looma is for CPU-bound work. It has no async support
   and closures should not block on I/O: a blocked thread holds up the
   whole parallel call.
-* **One top-level call at a time per pool.** Calls from different external
-  threads queue on a lock rather than interleave. Calls nested inside a
-  parallel closure do run concurrently, through work stealing.
+* **One round at a time per pool.** When another thread's call already
+  occupies the pool, a new top-level call does not wait: it works through
+  its range on its own thread and moves the rest onto the pool as soon as
+  the pool is free. Calls nested inside a parallel closure share the pool
+  through work stealing. `broadcast` does wait for the pool.
 * **A nested `broadcast`, or a call on a different pool** than the one
   running the enclosing closure, runs on the current thread.
+* **`scope` allocates.** Each spawned task is boxed, and threads waiting
+  for a long task sleep rather than steal other work.
 * **`reduce` must be associative and commutative**, because pieces are
   combined in whatever order threads finish. The deterministic variants
   only need associativity.
@@ -318,13 +359,27 @@ src/
   and made no consistent difference, so it was not added. The wins are in
   dispatch cost, CPU use, nested loops and early exit.
 * **Tiny loops are still fastest sequentially.** Keep a sequential path
-  for inputs that take well under a microsecond.
+  for inputs that take well under a microsecond, or set
+  `with_min_len(n)` so that short inputs stay on the calling thread.
 * **Deep recursion is bounded.** More than 1,024 pending nested joins on
   one thread makes the deeper levels run sequentially.
 
+## looma or rayon?
+
+Pick looma when parallel calls are frequent and short (per-frame work,
+request handlers, simulation steps), when you need to know that a call
+does not allocate, when idle CPU matters, or when you want deterministic
+float reductions, thread budgets or cancellation. Pick rayon when you need
+its full iterator catalogue (`flat_map`, `chain`, `par_bridge`), parallel
+iterators over hash maps and other collections, or a scheduler that has
+been in production for years. Large memory-bound loops and deep recursive
+`join` perform about the same on both. The two can live in one program;
+each keeps its own threads.
+
 ## looma and kinetio
 
-looma handles CPU-bound, data-parallel work. kinetio handles I/O. They
+looma handles CPU-bound, data-parallel work.
+[kinetio](https://crates.io/crates/kinetio) handles I/O. They
 solve different problems and are meant to be used together: do the I/O in
 kinetio and hand the heavy computation to looma. To keep the two off each
 other's cores, give looma its own with `pin_to_cores` (`affinity`
@@ -332,13 +387,18 @@ feature).
 
 ## Verification
 
-* `cargo test`: unit and integration tests, including panic propagation,
-  nested calls and concurrent submitters.
-* `tests/zero_alloc.rs`: a counting global allocator asserts that 6,200
-  parallel calls across every API (parallel iterators, early exits,
-  cancellation, nested joins, nested loops, deterministic reductions and
-  thread budgets included) make **zero** heap
-  allocations.
+* `cargo test`: unit and integration tests, including panic propagation
+  in every operation, nested calls, concurrent submitters and scopes.
+* `tests/zero_alloc.rs`: a counting global allocator asserts that 200
+  rounds of every non-allocating API (parallel iterators, unstable sorts,
+  early exits, fallible consumers, cancellation, nested joins, nested
+  loops, deterministic reductions and thread budgets included) make
+  **zero** heap allocations.
+* `tests/properties.rs`: seeded random loops, reductions and iterator
+  chains checked against sequential results, plus an ignored soak test of
+  sleep and wake-up (`LOOMA_SOAK_SECS=300 cargo test --release --test
+  properties -- --ignored`), which the nightly workflow runs on Linux,
+  macOS and Windows.
 * `tests/nested_loops.rs`: loops and reductions inside other parallel
   calls, including thread spread, budgets and panics.
 * `tests/par_iter.rs`: parallel iterators against their sequential
@@ -347,17 +407,19 @@ feature).
 * `tests/features.rs`: deterministic reductions, budgets, stats and core
   selection, alone and combined.
 * `cargo +nightly miri test --all-features --lib --test correctness --test
-  panics --test nested_join --test nested_loops --test features --test par_iter`: checks the unsafe code (stack
+  panics --test nested_join --test nested_loops --test features --test
+  par_iter --test properties --test scope`: checks the unsafe code (stack
   jobs, stolen jobs, disjoint sub-slices, `UnsafeCell` protocols). CI also
   runs the library's tests under Miri on Windows, where Miri checks the
   real `WaitOnAddress` calls; on Linux and macOS Miri cannot run the raw
   OS calls, so there the portable fallback is checked instead.
 * `RUSTFLAGS="--cfg loom" cargo test --release --lib loom`: exhaustively
-  model-checks the lock-free steal range and the job deque.
+  model-checks the lock-free steal range, the job deque, the sleep and
+  wake-up handshake of the epoch signal, and the completion latch.
 * `cargo clippy --all-targets --all-features` with `clippy::pedantic` and
   `undocumented_unsafe_blocks` enabled in `Cargo.toml`.
 
-Minimum supported Rust version: 1.100 (edition 2024).
+Minimum supported Rust version: 1.88 (edition 2024).
 
 ## Releasing
 

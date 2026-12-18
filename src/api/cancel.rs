@@ -27,7 +27,10 @@ use crate::pool::{self, ThreadPool};
 ///         token.cancel();
 ///     }
 /// });
-/// assert!(!finished);
+/// assert!(token.is_cancelled());
+/// // `finished` is `false` unless the other threads had already done every
+/// // other piece by the time the token was cancelled.
+/// # let _ = finished;
 /// ```
 #[derive(Debug, Default)]
 pub struct CancelToken {

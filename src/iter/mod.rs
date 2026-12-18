@@ -46,21 +46,37 @@
 
 mod adapters;
 mod collect;
+mod sort;
 mod sources;
 
 use core::iter::{Product, Sum};
 use core::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-pub use adapters::{Cloned, Copied, Enumerate, Filter, FilterMap, Map, WithCancel, Zip};
-pub use collect::FromParallelIterator;
+pub use adapters::{
+    Cloned, Copied, Enumerate, Filter, FilterMap, Fold, Map, MapInit, MinLen, Skip, StepBy, Take,
+    WithCancel, Zip,
+};
+pub use collect::{FromParallelIterator, ParallelExtend};
 pub use sources::{
     Chunks, ChunksMut, IntoIter, IntoParallelRefIterator, IntoParallelRefMutIterator, Iter,
-    IterMut, ParallelSlice, ParallelSliceMut, RangeIter,
+    IterMut, ParallelSlice, ParallelSliceMut, RangeIter, Windows,
 };
 
 use crate::CancelToken;
 use crate::pool;
+use sealed::Internal;
+
+/// Keeps the traits' internal methods out of reach of other crates.
+mod sealed {
+    /// Passed to the internal methods of [`ParallelIterator`] and
+    /// [`IndexedParallelIterator`](super::IndexedParallelIterator). Other
+    /// crates cannot name this type, so they can neither call those methods
+    /// nor implement the traits, which keeps them free to change.
+    #[derive(Clone, Copy, Debug)]
+    #[allow(unreachable_pub)]
+    pub struct Internal;
+}
 
 /// Base items searched between two checks of the shared "found" flag by
 /// the early-exit consumers. Small enough to stop quickly, large enough
@@ -92,8 +108,21 @@ impl<I: ParallelIterator> IntoParallelIterator for I {
 
 /// An iterator whose items are processed in parallel.
 ///
-/// See the [module docs](self) for an overview. The two hidden required
-/// methods describe the source; everything else is provided.
+/// See the [module docs](self) for an overview.
+///
+/// The trait is sealed: its implementations are the sources and adapters
+/// in this module, and other crates cannot add their own. To process
+/// another collection, collect references to its items into a `Vec` or
+/// use an index range.
+///
+/// ```compile_fail
+/// use looma::prelude::*;
+///
+/// struct Mine;
+/// impl ParallelIterator for Mine {
+///     type Item = u32;
+/// }
+/// ```
 #[must_use = "parallel iterators do nothing until a consumer is called"]
 pub trait ParallelIterator: Sized + Sync {
     /// The type of item this iterator yields.
@@ -106,18 +135,25 @@ pub trait ParallelIterator: Sized + Sync {
 
     /// Number of base indices of the source.
     #[doc(hidden)]
-    fn base_len(&self) -> usize;
+    fn base_len(&self, _: Internal) -> usize;
+
+    /// The smallest number of base indices worth handing to a thread as
+    /// one piece. Set by [`with_min_len`](IndexedParallelIterator::with_min_len).
+    #[doc(hidden)]
+    fn min_len(&self, _: Internal) -> usize {
+        1
+    }
 
     /// A sequential iterator over the items that come from the base
     /// indices in `range`.
     ///
     /// # Safety
     ///
-    /// `range` must lie within `0..self.base_len()`, and over the whole
+    /// `range` must lie within `0..self.base_len(Internal)`, and over the whole
     /// life of `self` no base index may be requested more than once.
     /// Sources that hand out `&mut` or owned items rely on this.
     #[doc(hidden)]
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = Self::Item>;
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = Self::Item>;
 
     /// Calls `f` on every item.
     ///
@@ -133,10 +169,14 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(Self::Item) + Sync,
     {
         pool::with_current(|pool| {
-            pool.for_each_range(0..self.base_len(), |range| {
-                // SAFETY: the pool passes every index exactly once.
-                unsafe { self.piece(range) }.for_each(&f);
-            });
+            pool.for_each_range_min(
+                0..self.base_len(Internal),
+                self.min_len(Internal),
+                |range| {
+                    // SAFETY: the pool passes every index exactly once.
+                    unsafe { self.piece(Internal, range) }.for_each(&f);
+                },
+            );
         });
     }
 
@@ -146,6 +186,87 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(Self::Item) -> R + Sync,
     {
         Map::new(self, f)
+    }
+
+    /// Transforms every item with `f`, which also gets mutable access to
+    /// a state made by `init`.
+    ///
+    /// Use it for scratch buffers, random number generators or anything
+    /// else that is expensive to create per item. `init` runs once per
+    /// piece of work, so a thread may create several states; never rely on
+    /// how many.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let words = ["looma", "parallel", "iterators"];
+    /// let upper: Vec<String> = words
+    ///     .par_iter()
+    ///     .map_init(String::new, |buffer, word| {
+    ///         buffer.clear();
+    ///         buffer.extend(word.chars().map(|c| c.to_ascii_uppercase()));
+    ///         buffer.clone()
+    ///     })
+    ///     .collect();
+    /// assert_eq!(upper, ["LOOMA", "PARALLEL", "ITERATORS"]);
+    /// ```
+    fn map_init<Init, S, F, R>(self, init: Init, f: F) -> MapInit<Self, Init, F>
+    where
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, Self::Item) -> R + Sync,
+    {
+        MapInit::new(self, init, f)
+    }
+
+    /// Calls `f` on every item with mutable access to a state made by
+    /// `init`, which runs once per piece of work. See
+    /// [`map_init`](Self::map_init).
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    ///
+    /// let total = AtomicU64::new(0);
+    /// (0..10_000u64).into_par_iter().for_each_init(Vec::new, |scratch, x| {
+    ///     scratch.clear();
+    ///     scratch.push(x);
+    ///     total.fetch_add(scratch[0], Ordering::Relaxed);
+    /// });
+    /// assert_eq!(total.into_inner(), 49_995_000);
+    /// ```
+    fn for_each_init<Init, S, F>(self, init: Init, f: F)
+    where
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, Self::Item) + Sync,
+    {
+        self.map_init(init, f).for_each(|()| {});
+    }
+
+    /// Folds the items of each piece of work into an accumulator that
+    /// starts at `identity()`, and yields the accumulators.
+    ///
+    /// Follow it with a consumer that combines them, usually
+    /// [`reduce`](Self::reduce) or [`sum`](Self::sum). How many
+    /// accumulators there are depends on how the work was split, so
+    /// `fold` must give the same final result for any split.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// // Count words longer than 4 letters, with one counter per piece.
+    /// let words = ["a", "parallel", "fold", "accumulates", "counts"];
+    /// let long: usize = words
+    ///     .par_iter()
+    ///     .fold(|| 0usize, |count, w| count + usize::from(w.len() > 4))
+    ///     .sum();
+    /// assert_eq!(long, 3);
+    /// ```
+    fn fold<Id, F, T>(self, identity: Id, fold: F) -> Fold<Self, Id, F>
+    where
+        Id: Fn() -> T + Sync,
+        F: Fn(T, Self::Item) -> T + Sync,
+    {
+        Fold::new(self, identity, fold)
     }
 
     /// Keeps the items for which `predicate` returns `true`.
@@ -229,7 +350,7 @@ pub trait ParallelIterator: Sized + Sync {
             &self,
             &identity,
             // SAFETY: see `fold_reduce`.
-            &|acc, range| unsafe { self.piece(range) }.fold(acc, &op),
+            &|acc, range| unsafe { self.piece(Internal, range) }.fold(acc, &op),
             &op,
         )
     }
@@ -248,7 +369,7 @@ pub trait ParallelIterator: Sized + Sync {
             &|| core::iter::empty::<Self::Item>().sum::<S>(),
             &|acc, range| {
                 // SAFETY: see `fold_reduce`.
-                let piece = unsafe { self.piece(range) };
+                let piece = unsafe { self.piece(Internal, range) };
                 [acc, piece.sum::<S>()].into_iter().sum()
             },
             &|a, b| [a, b].into_iter().sum(),
@@ -265,7 +386,7 @@ pub trait ParallelIterator: Sized + Sync {
             &|| core::iter::empty::<Self::Item>().product::<P>(),
             &|acc, range| {
                 // SAFETY: see `fold_reduce`.
-                let piece = unsafe { self.piece(range) };
+                let piece = unsafe { self.piece(Internal, range) };
                 [acc, piece.product::<P>()].into_iter().product()
             },
             &|a, b| [a, b].into_iter().product(),
@@ -278,7 +399,7 @@ pub trait ParallelIterator: Sized + Sync {
             &self,
             &|| 0,
             // SAFETY: see `fold_reduce`.
-            &|acc, range| acc + unsafe { self.piece(range) }.count(),
+            &|acc, range| acc + unsafe { self.piece(Internal, range) }.count(),
             &|a, b| a + b,
         )
     }
@@ -289,7 +410,7 @@ pub trait ParallelIterator: Sized + Sync {
     where
         Self::Item: Ord + Send,
     {
-        self.select(|candidate, best| candidate < best)
+        self.select(Internal, |candidate, best| candidate < best)
     }
 
     /// Returns the largest item, or `None` if the iterator is empty.
@@ -298,34 +419,67 @@ pub trait ParallelIterator: Sized + Sync {
     where
         Self::Item: Ord + Send,
     {
-        self.select(|candidate, best| candidate > best)
+        self.select(Internal, |candidate, best| candidate > best)
     }
 
     /// Returns the item with the smallest key, or `None` if the iterator
     /// is empty. Among equal minima, which one is returned is unspecified.
+    ///
+    /// `key` is called once per item.
     fn min_by_key<K, F>(self, key: F) -> Option<Self::Item>
     where
         Self::Item: Send,
-        K: Ord,
+        K: Ord + Send,
         F: Fn(&Self::Item) -> K + Sync,
     {
-        self.select(|candidate, best| key(candidate) < key(best))
+        select_by_key(&self, &key, |candidate, best| candidate < best)
     }
 
     /// Returns the item with the largest key, or `None` if the iterator
     /// is empty. Among equal maxima, which one is returned is unspecified.
+    ///
+    /// `key` is called once per item.
     fn max_by_key<K, F>(self, key: F) -> Option<Self::Item>
     where
         Self::Item: Send,
-        K: Ord,
+        K: Ord + Send,
         F: Fn(&Self::Item) -> K + Sync,
     {
-        self.select(|candidate, best| key(candidate) > key(best))
+        select_by_key(&self, &key, |candidate, best| candidate > best)
+    }
+
+    /// Returns the smallest item according to `compare`, or `None` if the
+    /// iterator is empty. Among equal minima, which one is returned is
+    /// unspecified.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let values = [2.5f64, -1.0, 7.25];
+    /// assert_eq!(values.par_iter().min_by(|a, b| a.total_cmp(b)), Some(&-1.0));
+    /// ```
+    fn min_by<F>(self, compare: F) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        F: Fn(&Self::Item, &Self::Item) -> core::cmp::Ordering + Sync,
+    {
+        self.select(Internal, |candidate, best| compare(candidate, best).is_lt())
+    }
+
+    /// Returns the largest item according to `compare`, or `None` if the
+    /// iterator is empty. Among equal maxima, which one is returned is
+    /// unspecified.
+    fn max_by<F>(self, compare: F) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        F: Fn(&Self::Item, &Self::Item) -> core::cmp::Ordering + Sync,
+    {
+        self.select(Internal, |candidate, best| compare(candidate, best).is_gt())
     }
 
     /// Keeps the item that `better(candidate, best)` prefers.
     #[doc(hidden)]
-    fn select<B>(self, better: B) -> Option<Self::Item>
+    fn select<B>(self, _: Internal, better: B) -> Option<Self::Item>
     where
         Self::Item: Send,
         B: Fn(&Self::Item, &Self::Item) -> bool + Sync,
@@ -338,7 +492,7 @@ pub trait ParallelIterator: Sized + Sync {
             &self,
             &|| None,
             // SAFETY: see `fold_reduce`.
-            &|acc, range| unsafe { self.piece(range) }.fold(acc, pick),
+            &|acc, range| unsafe { self.piece(Internal, range) }.fold(acc, pick),
             &|a, b| match b {
                 Some(b) => pick(a, b),
                 None => a,
@@ -368,6 +522,61 @@ pub trait ParallelIterator: Sized + Sync {
         C::from_par_iter(self)
     }
 
+    /// Splits the items of pairs into two collections, in order.
+    ///
+    /// The items are collected in parallel; filling the two collections
+    /// is sequential.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let (small, big): (Vec<u32>, Vec<u32>) = (0..4u32).into_par_iter().map(|x| (x, x * 100)).unzip();
+    /// assert_eq!(small, [0, 1, 2, 3]);
+    /// assert_eq!(big, [0, 100, 200, 300]);
+    /// ```
+    fn unzip<A, B, FromA, FromB>(self) -> (FromA, FromB)
+    where
+        Self: ParallelIterator<Item = (A, B)>,
+        A: Send,
+        B: Send,
+        FromA: Default + Extend<A>,
+        FromB: Default + Extend<B>,
+    {
+        self.collect::<Vec<_>>().into_iter().unzip()
+    }
+
+    /// Splits the items into those for which `predicate` returns `true`
+    /// and the others, keeping their order.
+    ///
+    /// `predicate` runs in parallel; filling the two collections is
+    /// sequential.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let (even, odd): (Vec<u32>, Vec<u32>) = (0..6u32).into_par_iter().partition(|x| x % 2 == 0);
+    /// assert_eq!(even, [0, 2, 4]);
+    /// assert_eq!(odd, [1, 3, 5]);
+    /// ```
+    fn partition<A, B, P>(self, predicate: P) -> (A, B)
+    where
+        Self::Item: Send,
+        A: Default + Extend<Self::Item>,
+        B: Default + Extend<Self::Item>,
+        P: Fn(&Self::Item) -> bool + Sync,
+    {
+        let tagged: Vec<(bool, Self::Item)> = self.map(|item| (predicate(&item), item)).collect();
+        let (mut yes, mut no) = (A::default(), B::default());
+        for (keep, item) in tagged {
+            if keep {
+                yes.extend(Some(item));
+            } else {
+                no.extend(Some(item));
+            }
+        }
+        (yes, no)
+    }
+
     /// Returns some item for which `predicate` returns `true`, stopping
     /// all threads soon after one is found. Not necessarily the first.
     ///
@@ -384,7 +593,7 @@ pub trait ParallelIterator: Sized + Sync {
     {
         search(&self, false, &|block| {
             // SAFETY: see `search`.
-            let item = unsafe { self.piece(block.clone()) }.find(&predicate)?;
+            let item = unsafe { self.piece(Internal, block.clone()) }.find(&predicate)?;
             Some((block.start, item))
         })
         .map(|(_, item)| item)
@@ -407,7 +616,7 @@ pub trait ParallelIterator: Sized + Sync {
     {
         search(&self, true, &|block| {
             // SAFETY: see `search`.
-            let item = unsafe { self.piece(block.clone()) }.find(&predicate)?;
+            let item = unsafe { self.piece(Internal, block.clone()) }.find(&predicate)?;
             Some((block.start, item))
         })
         .map(|(_, item)| item)
@@ -421,7 +630,7 @@ pub trait ParallelIterator: Sized + Sync {
     {
         search(&self, false, &|block| {
             // SAFETY: see `search`.
-            let found = unsafe { self.piece(block.clone()) }.any(&predicate);
+            let found = unsafe { self.piece(Internal, block.clone()) }.any(&predicate);
             found.then_some((block.start, ()))
         })
         .is_some()
@@ -435,6 +644,153 @@ pub trait ParallelIterator: Sized + Sync {
     {
         !self.any(|item| !predicate(item))
     }
+
+    /// Applies `f` to items until it returns some, stopping all threads
+    /// soon after; returns that result. Not necessarily the first in
+    /// iteration order.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let words = ["7", "x", "42", "y"];
+    /// let number = words.par_iter().find_map_any(|w| w.parse::<u32>().ok());
+    /// assert!(matches!(number, Some(7 | 42)));
+    /// ```
+    fn find_map_any<F, R>(self, f: F) -> Option<R>
+    where
+        F: Fn(Self::Item) -> Option<R> + Sync,
+        R: Send,
+    {
+        search(&self, false, &|block| {
+            // SAFETY: see `search`.
+            let found = unsafe { self.piece(Internal, block.clone()) }.find_map(&f)?;
+            Some((block.start, found))
+        })
+        .map(|(_, found)| found)
+    }
+
+    /// Returns `f` of the first item, in iteration order, for which it
+    /// returns some.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let words = ["x", "7", "y", "42"];
+    /// assert_eq!(words.par_iter().find_map_first(|w| w.parse::<u32>().ok()), Some(7));
+    /// ```
+    fn find_map_first<F, R>(self, f: F) -> Option<R>
+    where
+        F: Fn(Self::Item) -> Option<R> + Sync,
+        R: Send,
+    {
+        search(&self, true, &|block| {
+            // SAFETY: see `search`.
+            let found = unsafe { self.piece(Internal, block.clone()) }.find_map(&f)?;
+            Some((block.start, found))
+        })
+        .map(|(_, found)| found)
+    }
+
+    /// Calls `f` on every item until one call returns an error, then stops
+    /// all threads soon after and returns that error.
+    ///
+    /// If several items fail, which error is returned is unspecified.
+    /// Items after the failing one may or may not have been processed.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let inputs = ["1", "2", "three", "4"];
+    /// let result = inputs.par_iter().try_for_each(|s| s.parse::<u32>().map(drop));
+    /// assert!(result.is_err());
+    /// assert!(inputs[..2].par_iter().try_for_each(|s| s.parse::<u32>().map(drop)).is_ok());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error returned by `f`.
+    fn try_for_each<F, E>(self, f: F) -> Result<(), E>
+    where
+        F: Fn(Self::Item) -> Result<(), E> + Sync,
+        E: Send,
+    {
+        let failed = search(&self, false, &|block| {
+            // SAFETY: see `search`.
+            let error = unsafe { self.piece(Internal, block.clone()) }
+                .try_for_each(&f)
+                .err()?;
+            Some((block.start, error))
+        });
+        match failed {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Combines the `Ok` values of an iterator of results with `op`,
+    /// stopping all threads soon after an item or a call of `op` is an
+    /// error, and returning that error.
+    ///
+    /// `op` must be associative and commutative, and `identity()` must be
+    /// its identity element. If several errors occur, which one is
+    /// returned is unspecified.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let checked_sum = |values: &[u8]| {
+    ///     values
+    ///         .par_iter()
+    ///         .map(|&v| Ok::<u8, &str>(v))
+    ///         .try_reduce(|| 0, |a, b| a.checked_add(b).ok_or("overflow"))
+    /// };
+    /// assert_eq!(checked_sum(&[1, 2, 3]), Ok(6));
+    /// assert_eq!(checked_sum(&[200, 100]), Err("overflow"));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error yielded by the iterator or returned by `op`.
+    fn try_reduce<T, E, Id, Op>(self, identity: Id, op: Op) -> Result<T, E>
+    where
+        Self: ParallelIterator<Item = Result<T, E>>,
+        T: Send,
+        E: Send,
+        Id: Fn() -> T + Sync,
+        Op: Fn(T, T) -> Result<T, E> + Sync,
+    {
+        let stop = AtomicBool::new(false);
+        let combine = |a: Result<T, E>, b: Result<T, E>| match (a, b) {
+            (Ok(a), Ok(b)) => op(a, b).inspect_err(|_| stop.store(true, Ordering::Relaxed)),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        };
+        fold_reduce(
+            &self,
+            &|| Ok(identity()),
+            &|acc, range| {
+                // SAFETY: see `fold_reduce`.
+                let items = unsafe { self.piece(Internal, range) };
+                if acc.is_err() || stop.load(Ordering::Relaxed) {
+                    // A failure was seen: drop the items unprocessed.
+                    drop(items);
+                    return acc;
+                }
+                let mut acc = acc?;
+                for item in items {
+                    let next = item.and_then(|value| op(acc, value));
+                    acc = match next {
+                        Ok(value) => value,
+                        Err(error) => {
+                            stop.store(true, Ordering::Relaxed);
+                            return Err(error);
+                        }
+                    };
+                }
+                Ok(acc)
+            },
+            &combine,
+        )
+    }
 }
 
 /// A [`ParallelIterator`] that yields exactly one item per position, so
@@ -445,12 +801,12 @@ pub trait ParallelIterator: Sized + Sync {
 pub trait IndexedParallelIterator: ParallelIterator {
     /// Shortens the iterator to its first `len` items, dropping the rest.
     #[doc(hidden)]
-    fn truncate(&mut self, len: usize);
+    fn truncate(&mut self, _: Internal, len: usize);
 
     /// Number of items.
     #[must_use]
     fn len(&self) -> usize {
-        self.base_len()
+        self.base_len(Internal)
     }
 
     /// Whether the iterator has no items.
@@ -470,6 +826,68 @@ pub trait IndexedParallelIterator: ParallelIterator {
     /// ```
     fn enumerate(self) -> Enumerate<Self> {
         Enumerate::new(self)
+    }
+
+    /// Hands out at least `min` items at a time, so that inputs of up to
+    /// `min` items run on the calling thread and larger ones use at most
+    /// `len / min` threads.
+    ///
+    /// Dispatching a parallel call costs a few microseconds, which is more
+    /// than a cheap loop over a few thousand items takes on one core. Set
+    /// `min` to the number of items that take roughly 10 to 50 µs, and
+    /// small inputs skip the pool without a separate sequential path.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let values: Vec<u64> = (0..1000).collect();
+    /// // Under 100k items: summed on the calling thread.
+    /// let sum: u64 = values.par_iter().with_min_len(100_000).sum();
+    /// assert_eq!(sum, 499_500);
+    /// ```
+    fn with_min_len(self, min: usize) -> MinLen<Self> {
+        MinLen::new(self, min)
+    }
+
+    /// Keeps the first `n` items. Owned items after them are dropped.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let first: Vec<u32> = (0..100u32).into_par_iter().take(3).collect();
+    /// assert_eq!(first, [0, 1, 2]);
+    /// ```
+    fn take(self, n: usize) -> Take<Self> {
+        Take::new(self, n)
+    }
+
+    /// Skips the first `n` items. Owned skipped items are dropped right
+    /// away.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let rest: Vec<u32> = (0..5u32).into_par_iter().skip(3).collect();
+    /// assert_eq!(rest, [3, 4]);
+    /// ```
+    fn skip(self, n: usize) -> Skip<Self> {
+        Skip::new(self, n)
+    }
+
+    /// Yields the first item and then every `step`-th one.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let every_third: Vec<u32> = (0..10u32).into_par_iter().step_by(3).collect();
+    /// assert_eq!(every_third, [0, 3, 6, 9]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `step` is 0.
+    fn step_by(self, step: usize) -> StepBy<Self> {
+        StepBy::new(self, step)
     }
 
     /// Walks two indexed iterators in lockstep, stopping at the shorter.
@@ -516,7 +934,7 @@ pub trait IndexedParallelIterator: ParallelIterator {
     {
         search(&self, false, &|block| {
             // SAFETY: see `search`.
-            let offset = unsafe { self.piece(block.clone()) }.position(&predicate)?;
+            let offset = unsafe { self.piece(Internal, block.clone()) }.position(&predicate)?;
             Some((block.start + offset, block.start + offset))
         })
         .map(|(_, index)| index)
@@ -537,11 +955,45 @@ pub trait IndexedParallelIterator: ParallelIterator {
     {
         search(&self, true, &|block| {
             // SAFETY: see `search`.
-            let offset = unsafe { self.piece(block.clone()) }.position(&predicate)?;
+            let offset = unsafe { self.piece(Internal, block.clone()) }.position(&predicate)?;
             Some((block.start + offset, block.start + offset))
         })
         .map(|(_, index)| index)
     }
+}
+
+/// Keeps the item whose key `better(candidate_key, best_key)` prefers,
+/// computing each item's key once.
+fn select_by_key<I, K>(
+    iter: &I,
+    key: &(impl Fn(&I::Item) -> K + Sync),
+    better: impl Fn(&K, &K) -> bool + Sync,
+) -> Option<I::Item>
+where
+    I: ParallelIterator,
+    I::Item: Send,
+    K: Send,
+{
+    let pick = |best: Option<(K, I::Item)>, candidate: (K, I::Item)| match best {
+        Some(best) if !better(&candidate.0, &best.0) => Some(best),
+        _ => Some(candidate),
+    };
+    fold_reduce(
+        iter,
+        &|| None,
+        &|acc, range| {
+            // SAFETY: `fold_reduce` passes every base index exactly once,
+            // and `iter` is borrowed from the consumer that owns it.
+            unsafe { iter.piece(Internal, range) }
+                .map(|item| (key(&item), item))
+                .fold(acc, pick)
+        },
+        &|a, b| match b {
+            Some(b) => pick(a, b),
+            None => a,
+        },
+    )
+    .map(|(_, item)| item)
 }
 
 /// Folds base ranges into a per-thread accumulator and reduces those.
@@ -559,7 +1011,15 @@ where
     I: ParallelIterator,
     T: Send,
 {
-    pool::with_current(|pool| pool.fold_reduce(0..iter.base_len(), identity, fold, reduce))
+    pool::with_current(|pool| {
+        pool.fold_reduce_min(
+            0..iter.base_len(Internal),
+            iter.min_len(Internal),
+            identity,
+            fold,
+            reduce,
+        )
+    })
 }
 
 /// Shared engine of the early-exit consumers.
@@ -588,8 +1048,9 @@ where
         (a, b) => a.or(b),
     };
     pool::with_current(|pool| {
-        pool.fold_reduce(
-            0..iter.base_len(),
+        pool.fold_reduce_min(
+            0..iter.base_len(Internal),
+            iter.min_len(Internal),
             || None,
             |mut best, range| {
                 let mut start = range.start;
@@ -599,7 +1060,7 @@ where
                     if start >= limit.load(Ordering::Relaxed) {
                         // SAFETY: these indices were not requested yet, and
                         // will not be: the loop ends here.
-                        drop(unsafe { iter.piece(start..range.end) });
+                        drop(unsafe { iter.piece(Internal, start..range.end) });
                         break;
                     }
                     let block = start..range.end.min(start + SEARCH_BLOCK);

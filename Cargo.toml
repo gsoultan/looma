@@ -2,7 +2,7 @@
 name = "looma"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.88"
 authors = ["Gembit Soultan Shirazi <gembit.soultan@gmail.com>"]
 license = "MIT"
 description = "A zero-allocation data-parallel runtime: parallel loops, reductions and join with range stealing, nested work stealing and spin-then-park workers."

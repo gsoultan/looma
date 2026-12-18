@@ -86,6 +86,47 @@ fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64
         data.par_iter()
             .map(|x| x.wrapping_add(1))
             .collect_into_vec(collected);
+        let needle_ok = data[data.len() / 3];
+        data.par_sort_unstable();
+        data.par_sort_unstable_by(|a, b| b.cmp(a));
+        black_box(data.par_iter().min_by(Ord::cmp));
+        let _ = black_box(
+            data.par_iter()
+                .try_for_each(|&x| if x == needle_ok { Err(x) } else { Ok(()) }),
+        );
+        let _ = black_box(
+            data.par_iter()
+                .map(|&x| Ok::<u64, ()>(x))
+                .try_reduce(|| 0, |a, b| Ok(a.wrapping_add(b))),
+        );
+        black_box(
+            data.par_iter()
+                .find_map_first(|&x| (x == needle_ok).then_some(x)),
+        );
+        black_box(
+            data.par_iter()
+                .with_min_len(4096)
+                .copied()
+                .reduce(|| 0, u64::wrapping_add),
+        );
+        black_box(
+            data.par_iter()
+                .map_init(
+                    || 0u64,
+                    |state, &x| {
+                        *state += 1;
+                        x ^ *state
+                    },
+                )
+                .reduce(|| 0, u64::wrapping_add),
+        );
+        data.par_iter()
+            .for_each_init(|| [0u64; 4], |scratch, &x| scratch[0] = black_box(x));
+        black_box(
+            data.par_iter()
+                .fold(|| 0u64, |acc, &x| acc.wrapping_add(x))
+                .reduce(|| 0, u64::wrapping_add),
+        );
 
         // Early exits, hit and miss.
         let needle = data[data.len() / 2];
@@ -185,6 +226,6 @@ fn main() {
         "parallel calls allocated {allocations} times"
     );
     println!(
-        "zero_alloc: ok (0 allocations across 6200 parallel calls, including parallel iterators, early exits, cancellation, nested joins, nested loops, deterministic reductions and thread budgets)"
+        "zero_alloc: ok (0 allocations across 200 rounds of every non-allocating API, including parallel iterators, sorts, early exits, fallible consumers, cancellation, nested joins, nested loops, deterministic reductions and thread budgets)"
     );
 }
