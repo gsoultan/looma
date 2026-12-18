@@ -669,11 +669,11 @@ fn index_adapters_drop_owned_items_exactly_once() {
             .into_par_iter()
             .skip(10)
             .step_by(3)
-            .take(50)
+            .take(30)
             .collect();
-        assert_eq!(kept.len(), 50);
+        assert_eq!(kept.len(), 30);
         assert_eq!(kept[1].value, 13);
-        assert_eq!(live.load(Ordering::Relaxed), 50);
+        assert_eq!(live.load(Ordering::Relaxed), 30);
         drop(kept);
         assert_eq!(live.load(Ordering::Relaxed), 0);
         // Never driven.
@@ -1076,4 +1076,60 @@ fn runs_on_the_global_pool_by_default() {
         values.par_iter().position_first(|&v| v == n - 1),
         Some(n - 1)
     );
+}
+
+#[test]
+fn parallel_sorts_match_sequential() {
+    let pool = pool();
+    let n = scaled(300_000, 400);
+    let scrambled: Vec<(u32, u32)> = (0..n)
+        .map(|i| {
+            let i = u32::try_from(i).unwrap();
+            // Many equal keys, to check stability.
+            ((i.wrapping_mul(2_654_435_761) >> 7) % 1000, i)
+        })
+        .collect();
+    pool.install(|| {
+        let mut stable = scrambled.clone();
+        stable.par_sort_by_key(|&(key, _)| key);
+        let mut expected = scrambled.clone();
+        expected.sort_by_key(|&(key, _)| key);
+        assert_eq!(
+            stable, expected,
+            "stable sort must keep equal keys in order"
+        );
+
+        let mut unstable = scrambled.clone();
+        unstable.par_sort_unstable();
+        let mut expected = scrambled.clone();
+        expected.sort_unstable();
+        assert_eq!(unstable, expected);
+
+        let mut by_key = scrambled.clone();
+        by_key.par_sort_unstable_by_key(|&(key, _)| std::cmp::Reverse(key));
+        assert!(by_key.windows(2).all(|w| w[0].0 >= w[1].0));
+
+        for len in [0, 1, 2, 3, 8191, 8192, 8193, 20_001] {
+            let mut values: Vec<u64> = (0..len as u64).rev().map(|x| x % 97).collect();
+            let mut sorted = values.clone();
+            sorted.sort_unstable();
+            let mut other = values.clone();
+            values.par_sort();
+            other.par_sort_unstable();
+            assert_eq!(values, sorted, "len {len}");
+            assert_eq!(other, sorted, "len {len}");
+        }
+    });
+    // Strings, on a one-thread pool and on the global pool.
+    let mut words: Vec<String> = (0..scaled(20_000, 100))
+        .map(|i| format!("w{}", i * 7919 % 10_007))
+        .collect();
+    let mut expected = words.clone();
+    expected.sort();
+    let one = ThreadPool::builder().num_threads(1).build().unwrap();
+    let mut copy = words.clone();
+    one.install(|| copy.par_sort());
+    assert_eq!(copy, expected);
+    words.par_sort();
+    assert_eq!(words, expected);
 }
