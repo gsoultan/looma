@@ -223,6 +223,52 @@ fn zip_and_enumerate() {
 }
 
 #[test]
+fn zip_truncates_every_indexed_iterator_to_the_shorter_side() {
+    let pool = pool();
+    let long: Vec<u32> = (0..1000).collect();
+    let short: Vec<u32> = (0..37).collect();
+    pool.install(|| {
+        // `map`, `copied`, `cloned` and `enumerate` on the longer side.
+        let got: Vec<(u32, u32)> = long
+            .par_iter()
+            .map(|x| x * 2)
+            .zip(short.par_iter().copied())
+            .collect();
+        assert_eq!(got, (0..37).map(|x| (x * 2, x)).collect::<Vec<_>>());
+        let got: Vec<(u32, u32)> = long
+            .par_iter()
+            .copied()
+            .zip(&short)
+            .map(|(a, b)| (a, *b))
+            .collect();
+        assert_eq!(got, (0..37).map(|x| (x, x)).collect::<Vec<_>>());
+        let got: Vec<(u32, &u32)> = long.par_iter().cloned().zip(&short).collect();
+        assert_eq!(got.len(), 37);
+        let got: Vec<((usize, &u32), &u32)> = long.par_iter().enumerate().zip(&short).collect();
+        assert_eq!(got.last(), Some(&((36, &36), &36)));
+        // Chunks: 1000 items in chunks of 7 is 143 chunks; keep 10.
+        let got: Vec<(&[u32], u32)> = long.par_chunks(7).zip(0..10u32).collect();
+        assert_eq!(got.len(), 10);
+        assert_eq!(got[9].0, &long[63..70]);
+        let mut target = long.clone();
+        target
+            .par_chunks_mut(7)
+            .zip(0..3u32)
+            .for_each(|(chunk, i)| chunk.fill(i + 5000));
+        assert!(target[..21].iter().all(|&x| x >= 5000));
+        assert_eq!(&target[21..], &long[21..]);
+        // Shorter side first, and zip of zips.
+        let got: Vec<((u32, u32), u32)> = short
+            .par_iter()
+            .copied()
+            .zip(long.par_iter().copied())
+            .zip(0..5u32)
+            .collect();
+        assert_eq!(got, (0..5).map(|x| ((x, x), x)).collect::<Vec<_>>());
+    });
+}
+
+#[test]
 fn owned_items_are_moved_or_dropped_exactly_once() {
     let pool = pool();
     let n = scaled(3000, 130);

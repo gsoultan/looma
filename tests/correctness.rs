@@ -242,3 +242,30 @@ fn pool_drops_cleanly_while_parked() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     drop(pool);
 }
+
+/// Loops longer than `u32::MAX` items run in several rounds. Summing only
+/// the piece lengths keeps this fast while every round still runs.
+#[cfg(all(target_pointer_width = "64", not(miri)))]
+#[test]
+fn loops_longer_than_u32_max_run_in_several_rounds() {
+    let len = (1usize << 33) + 12_345;
+    for pool in pools() {
+        let covered = pool.fold_reduce(
+            0..len,
+            || 0usize,
+            |acc, piece| acc + piece.len(),
+            |a, b| a + b,
+        );
+        assert_eq!(covered, len);
+        // Pieces must stay inside the range and must not overlap.
+        let max_end = AtomicUsize::new(0);
+        let pieces = AtomicUsize::new(0);
+        pool.for_each_range(5..len, |piece| {
+            assert!(piece.start >= 5 && piece.end <= len && !piece.is_empty());
+            max_end.fetch_max(piece.end, Ordering::Relaxed);
+            pieces.fetch_add(piece.len(), Ordering::Relaxed);
+        });
+        assert_eq!(pieces.into_inner(), len - 5);
+        assert_eq!(max_end.into_inner(), len);
+    }
+}
