@@ -86,7 +86,21 @@ fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64
         data.par_iter()
             .map(|x| x.wrapping_add(1))
             .collect_into_vec(collected);
+        let needle_ok = data[data.len() / 3];
         black_box(data.par_iter().min_by(Ord::cmp));
+        let _ = black_box(
+            data.par_iter()
+                .try_for_each(|&x| if x == needle_ok { Err(x) } else { Ok(()) }),
+        );
+        let _ = black_box(
+            data.par_iter()
+                .map(|&x| Ok::<u64, ()>(x))
+                .try_reduce(|| 0, |a, b| Ok(a.wrapping_add(b))),
+        );
+        black_box(
+            data.par_iter()
+                .find_map_first(|&x| (x == needle_ok).then_some(x)),
+        );
         black_box(
             data.par_iter()
                 .with_min_len(4096)
