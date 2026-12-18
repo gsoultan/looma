@@ -5,6 +5,7 @@ use core::fmt;
 use std::error::Error;
 use std::io;
 use std::num::NonZeroUsize;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -26,7 +27,7 @@ const DEFAULT_YIELDS: u32 = 4;
 /// assert_eq!(pool.num_threads(), 4);
 /// # Ok::<(), looma::BuildError>(())
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[must_use]
 pub struct ThreadPoolBuilder {
     num_threads: Option<NonZeroUsize>,
@@ -35,6 +36,27 @@ pub struct ThreadPoolBuilder {
     pin_threads: bool,
     /// Cores the workers are confined to; empty means every core.
     cores: Vec<usize>,
+    thread_name: Option<Arc<NameFn>>,
+    start_handler: Option<Arc<HandlerFn>>,
+    exit_handler: Option<Arc<HandlerFn>>,
+}
+
+type NameFn = dyn Fn(usize) -> String + Send + Sync;
+type HandlerFn = dyn Fn(usize) + Send + Sync;
+
+impl fmt::Debug for ThreadPoolBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadPoolBuilder")
+            .field("num_threads", &self.num_threads)
+            .field("spin", &self.spin)
+            .field("stack_size", &self.stack_size)
+            .field("pin_threads", &self.pin_threads)
+            .field("cores", &self.cores)
+            .field("thread_name", &self.thread_name.is_some())
+            .field("start_handler", &self.start_handler.is_some())
+            .field("exit_handler", &self.exit_handler.is_some())
+            .finish()
+    }
 }
 
 impl Default for ThreadPoolBuilder {
@@ -55,7 +77,53 @@ impl ThreadPoolBuilder {
             stack_size: None,
             pin_threads: false,
             cores: Vec::new(),
+            thread_name: None,
+            start_handler: None,
+            exit_handler: None,
         }
+    }
+
+    /// Names worker threads: worker `i` (from 1; participant 0 is the
+    /// calling thread) is named `name(i)`. Defaults to `looma-{i}`.
+    ///
+    /// Names show up in debuggers, profilers and panic messages. They are
+    /// made once, when the pool is built.
+    ///
+    /// ```
+    /// let pool = looma::ThreadPool::builder()
+    ///     .num_threads(2)
+    ///     .thread_name(|i| format!("render-{i}"))
+    ///     .build()?;
+    /// pool.broadcast(|ctx| {
+    ///     if ctx.index() == 1 {
+    ///         assert_eq!(std::thread::current().name(), Some("render-1"));
+    ///     }
+    /// });
+    /// # Ok::<(), looma::BuildError>(())
+    /// ```
+    pub fn thread_name(mut self, name: impl Fn(usize) -> String + Send + Sync + 'static) -> Self {
+        self.thread_name = Some(Arc::new(name));
+        self
+    }
+
+    /// Runs `handler(i)` on worker `i` when it starts, before it takes
+    /// part in any parallel call. Use it to set up thread-local state,
+    /// register the thread with a profiler, or set its priority.
+    ///
+    /// The handler must not panic: a panic aborts the process, since the
+    /// pool cannot run without the worker.
+    pub fn start_handler(mut self, handler: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        self.start_handler = Some(Arc::new(handler));
+        self
+    }
+
+    /// Runs `handler(i)` on worker `i` when it exits, after the pool was
+    /// dropped. Dropping the pool waits for every exit handler.
+    ///
+    /// The handler must not panic: a panic aborts the process.
+    pub fn exit_handler(mut self, handler: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        self.exit_handler = Some(Arc::new(handler));
+        self
     }
 
     /// Sets the number of participating threads, including the caller.
@@ -153,13 +221,25 @@ impl ThreadPoolBuilder {
         for index in 1..participants {
             let registry = Arc::clone(&pool.registry);
             let core = cores.get(index);
-            let mut thread = thread::Builder::new().name(format!("looma-{index}"));
+            let name = match &self.thread_name {
+                Some(name) => name(index),
+                None => format!("looma-{index}"),
+            };
+            let mut thread = thread::Builder::new().name(name);
             if let Some(bytes) = self.stack_size {
                 thread = thread.stack_size(bytes);
             }
+            let start = self.start_handler.clone();
+            let exit = self.exit_handler.clone();
             let spawned = thread.spawn(move || {
                 CoreIds::pin(core);
+                if let Some(start) = start {
+                    run_handler(&*start, index);
+                }
                 registry.worker_main(index);
+                if let Some(exit) = exit {
+                    run_handler(&*exit, index);
+                }
             });
             match spawned {
                 Ok(handle) => pool.workers.push(handle),
@@ -180,6 +260,15 @@ impl ThreadPoolBuilder {
     /// [`BuildError::Spawn`] if a thread could not be created.
     pub fn build_global(self) -> Result<(), BuildError> {
         global::install(self.build()?)
+    }
+}
+
+/// Runs a start or exit handler, aborting the process if it panics: a
+/// worker that died would leave every later parallel call waiting for it.
+fn run_handler(handler: &HandlerFn, index: usize) {
+    if panic::catch_unwind(AssertUnwindSafe(|| handler(index))).is_err() {
+        eprintln!("looma: a thread start or exit handler panicked; aborting");
+        std::process::abort();
     }
 }
 
