@@ -86,7 +86,7 @@ looma = "0.2"
 ```
 
 Optional features: `stats` (live per-thread counters) and `affinity` (pin
-worker threads to cores, or to cores you choose). Requires Rust 1.100 or
+worker threads to cores, or to cores you choose). Requires Rust 1.88 or
 newer.
 
 ## Quick start
@@ -357,7 +357,7 @@ feature).
 * `cargo clippy --all-targets --all-features` with `clippy::pedantic` and
   `undocumented_unsafe_blocks` enabled in `Cargo.toml`.
 
-Minimum supported Rust version: 1.100 (edition 2024).
+Minimum supported Rust version: 1.88 (edition 2024).
 
 ## Releasing
 

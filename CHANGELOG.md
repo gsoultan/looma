@@ -4,6 +4,13 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The minimum supported Rust version is now 1.88 (was 1.100). CI runs
+  the full test suite on 1.88.
+
 ## [0.2.0] - 2026-12-15
 
 No dependencies: looma now builds from the standard library alone.
