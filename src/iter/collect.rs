@@ -4,6 +4,8 @@
 //! Collecting parallel iterators into vectors.
 
 use core::ops::Range;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -33,6 +35,75 @@ impl<T: Send> FromParallelIterator<T> for Vec<T> {
             in_runs(&iter)
         }
     }
+}
+
+/// Extending a collection with the items of a parallel iterator.
+pub trait ParallelExtend<T> {
+    /// Appends the items of `iter`, in order.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut squares = vec![0u32];
+    /// squares.par_extend((1..4u32).into_par_iter().map(|x| x * x));
+    /// assert_eq!(squares, [0, 1, 4, 9]);
+    /// ```
+    fn par_extend<I>(&mut self, iter: I)
+    where
+        I: IntoParallelIterator<Item = T>;
+}
+
+impl<T: Send> ParallelExtend<T> for Vec<T> {
+    fn par_extend<I>(&mut self, iter: I)
+    where
+        I: IntoParallelIterator<Item = T>,
+    {
+        let iter = iter.into_par_iter();
+        if I::Iter::EXACT {
+            exact_append(&iter, self);
+        } else {
+            let mut items = in_runs(&iter);
+            self.append(&mut items);
+        }
+    }
+}
+
+/// Implements `FromParallelIterator` for collections that are built from
+/// a `Vec` collected in parallel. Building them is sequential.
+macro_rules! from_vec {
+    ($(
+        $(#[$doc:meta])*
+        impl[$($param:tt)*] for $target:ty, item $item:ty, where ($($bounds:tt)*);
+    )*) => {$(
+        $(#[$doc])*
+        impl<$($param)*> FromParallelIterator<$item> for $target
+        where
+            $($bounds)*
+        {
+            fn from_par_iter<I>(iter: I) -> Self
+            where
+                I: IntoParallelIterator<Item = $item>,
+            {
+                Vec::from_par_iter(iter).into_iter().collect()
+            }
+        }
+    )*};
+}
+
+from_vec! {
+    /// Collects key-value pairs; later pairs win, as with `Iterator::collect`.
+    impl[K, V, S] for HashMap<K, V, S>, item (K, V),
+        where (K: Eq + Hash + Send, V: Send, S: BuildHasher + Default);
+    impl[T, S] for HashSet<T, S>, item T, where (T: Eq + Hash + Send, S: BuildHasher + Default);
+    /// Collects key-value pairs; later pairs win, as with `Iterator::collect`.
+    impl[K, V] for BTreeMap<K, V>, item (K, V), where (K: Ord + Send, V: Send);
+    impl[T] for BTreeSet<T>, item T, where (T: Ord + Send);
+    impl[T] for BinaryHeap<T>, item T, where (T: Ord + Send);
+    impl[T] for VecDeque<T>, item T, where (T: Send);
+    impl[T] for Box<[T]>, item T, where (T: Send);
+    impl[] for String, item char, where ();
+    impl['a] for String, item &'a str, where ();
+    impl[] for String, item String, where ();
 }
 
 /// Collects an iterator of results: `Ok` with every value if no item is
@@ -130,18 +201,30 @@ unsafe impl<T: Send> Sync for SendPtr<T> {}
 
 /// Collects an iterator that claims to yield one item per base index
 /// straight into `target`, replacing its contents.
-///
-/// The claim is checked rather than trusted: the items are only exposed
-/// if every slot was written.
 pub(super) fn exact_into<I>(iter: &I, target: &mut Vec<I::Item>)
 where
     I: ParallelIterator,
     I::Item: Send,
 {
-    let len = iter.base_len(Internal);
     target.clear();
+    exact_append(iter, target);
+}
+
+/// Appends the items of an iterator that claims to yield one item per
+/// base index straight to the end of `target`.
+///
+/// The claim is checked rather than trusted: the items are only exposed
+/// if every slot was written.
+fn exact_append<I>(iter: &I, target: &mut Vec<I::Item>)
+where
+    I: ParallelIterator,
+    I::Item: Send,
+{
+    let len = iter.base_len(Internal);
+    let offset = target.len();
     target.reserve(len);
-    let buffer = SendPtr(target.as_mut_ptr());
+    // SAFETY: `offset + len <= capacity` after the reserve above.
+    let buffer = SendPtr(unsafe { target.as_mut_ptr().add(offset) });
     let written = AtomicUsize::new(0);
     pool::with_current(|pool| {
         pool.for_each_range_min(0..len, iter.min_len(Internal), |range: Range<usize>| {
@@ -168,9 +251,9 @@ where
         written.into_inner() == len,
         "a parallel iterator yielded fewer items than its length"
     );
-    // SAFETY: all `len` slots are initialized (checked above) and within
-    // the capacity reserved above.
-    unsafe { target.set_len(len) };
+    // SAFETY: all `len` slots after `offset` are initialized (checked
+    // above) and within the capacity reserved above.
+    unsafe { target.set_len(offset + len) };
 }
 
 /// Items produced from a contiguous run of base indices starting at `start`.

@@ -56,7 +56,7 @@ pub use adapters::{
     Cloned, Copied, Enumerate, Filter, FilterMap, Fold, Map, MapInit, MinLen, Skip, StepBy, Take,
     WithCancel, Zip,
 };
-pub use collect::FromParallelIterator;
+pub use collect::{FromParallelIterator, ParallelExtend};
 pub use sources::{
     Chunks, ChunksMut, IntoIter, IntoParallelRefIterator, IntoParallelRefMutIterator, Iter,
     IterMut, ParallelSlice, ParallelSliceMut, RangeIter, Windows,
@@ -519,6 +519,61 @@ pub trait ParallelIterator: Sized + Sync {
         C: FromParallelIterator<Self::Item>,
     {
         C::from_par_iter(self)
+    }
+
+    /// Splits the items of pairs into two collections, in order.
+    ///
+    /// The items are collected in parallel; filling the two collections
+    /// is sequential.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let (small, big): (Vec<u32>, Vec<u32>) = (0..4u32).into_par_iter().map(|x| (x, x * 100)).unzip();
+    /// assert_eq!(small, [0, 1, 2, 3]);
+    /// assert_eq!(big, [0, 100, 200, 300]);
+    /// ```
+    fn unzip<A, B, FromA, FromB>(self) -> (FromA, FromB)
+    where
+        Self: ParallelIterator<Item = (A, B)>,
+        A: Send,
+        B: Send,
+        FromA: Default + Extend<A>,
+        FromB: Default + Extend<B>,
+    {
+        self.collect::<Vec<_>>().into_iter().unzip()
+    }
+
+    /// Splits the items into those for which `predicate` returns `true`
+    /// and the others, keeping their order.
+    ///
+    /// `predicate` runs in parallel; filling the two collections is
+    /// sequential.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let (even, odd): (Vec<u32>, Vec<u32>) = (0..6u32).into_par_iter().partition(|x| x % 2 == 0);
+    /// assert_eq!(even, [0, 2, 4]);
+    /// assert_eq!(odd, [1, 3, 5]);
+    /// ```
+    fn partition<A, B, P>(self, predicate: P) -> (A, B)
+    where
+        Self::Item: Send,
+        A: Default + Extend<Self::Item>,
+        B: Default + Extend<Self::Item>,
+        P: Fn(&Self::Item) -> bool + Sync,
+    {
+        let tagged: Vec<(bool, Self::Item)> = self.map(|item| (predicate(&item), item)).collect();
+        let (mut yes, mut no) = (A::default(), B::default());
+        for (keep, item) in tagged {
+            if keep {
+                yes.extend(Some(item));
+            } else {
+                no.extend(Some(item));
+            }
+        }
+        (yes, no)
     }
 
     /// Returns some item for which `predicate` returns `true`, stopping
