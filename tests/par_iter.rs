@@ -569,6 +569,189 @@ fn fallible_consumers_drop_owned_items_exactly_once() {
 }
 
 #[test]
+fn take_skip_and_step_by_match_sequential() {
+    let pool = pool();
+    let n = scaled(10_000, 300);
+    let values: Vec<usize> = (0..n).collect();
+    pool.install(|| {
+        for k in [0, 1, 2, 7, n / 3, n - 1, n, n + 5] {
+            let got: Vec<usize> = values.par_iter().copied().take(k).collect();
+            assert_eq!(
+                got,
+                values.iter().copied().take(k).collect::<Vec<_>>(),
+                "take {k}"
+            );
+            let got: Vec<usize> = values.par_iter().copied().skip(k).collect();
+            assert_eq!(
+                got,
+                values.iter().copied().skip(k).collect::<Vec<_>>(),
+                "skip {k}"
+            );
+            let got: Vec<(usize, usize)> = values.par_iter().copied().skip(k).enumerate().collect();
+            assert_eq!(
+                got,
+                values
+                    .iter()
+                    .copied()
+                    .skip(k)
+                    .enumerate()
+                    .collect::<Vec<_>>()
+            );
+            let got: Vec<(usize, usize)> = values.par_iter().copied().enumerate().skip(k).collect();
+            assert_eq!(
+                got,
+                values
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .skip(k)
+                    .collect::<Vec<_>>()
+            );
+        }
+        for step in [1, 2, 3, 64, n - 1, n, n + 1] {
+            let got: Vec<usize> = values.par_iter().copied().step_by(step).collect();
+            assert_eq!(
+                got,
+                values.iter().copied().step_by(step).collect::<Vec<_>>(),
+                "step {step}"
+            );
+            let sum: usize = (0..n).into_par_iter().step_by(step).sum();
+            assert_eq!(sum, (0..n).step_by(step).sum::<usize>());
+        }
+        // Combined, and zipped (which truncates through every adapter).
+        let got: Vec<usize> = values
+            .par_iter()
+            .copied()
+            .skip(5)
+            .step_by(3)
+            .take(40)
+            .collect();
+        assert_eq!(
+            got,
+            values
+                .iter()
+                .copied()
+                .skip(5)
+                .step_by(3)
+                .take(40)
+                .collect::<Vec<_>>()
+        );
+        let got: Vec<(usize, usize)> = values
+            .par_iter()
+            .copied()
+            .step_by(7)
+            .zip(values.par_iter().copied().skip(11))
+            .zip(0..25usize)
+            .map(|(pair, _)| pair)
+            .collect();
+        let expected: Vec<(usize, usize)> = values
+            .iter()
+            .copied()
+            .step_by(7)
+            .zip(values.iter().copied().skip(11))
+            .take(25)
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            values.par_iter().skip(10).position_first(|&x| x == 30),
+            Some(20)
+        );
+    });
+}
+
+#[test]
+fn index_adapters_drop_owned_items_exactly_once() {
+    let pool = pool();
+    let n = scaled(3000, 130);
+    let live = Arc::new(AtomicUsize::new(0));
+    pool.install(|| {
+        let kept: Vec<Tracked> = Tracked::many(n, &live)
+            .into_par_iter()
+            .skip(10)
+            .step_by(3)
+            .take(50)
+            .collect();
+        assert_eq!(kept.len(), 50);
+        assert_eq!(kept[1].value, 13);
+        assert_eq!(live.load(Ordering::Relaxed), 50);
+        drop(kept);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        // Never driven.
+        drop(Tracked::many(n, &live).into_par_iter().skip(7));
+        drop(
+            Tracked::many(n, &live)
+                .into_par_iter()
+                .take(7)
+                .map(|t| t.value),
+        );
+        drop(Tracked::many(n, &live).into_par_iter().step_by(2));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        // Skipping everything, then early exit.
+        assert_eq!(
+            Tracked::many(n, &live).into_par_iter().skip(n + 1).count(),
+            0
+        );
+        let found = Tracked::many(n, &live)
+            .into_par_iter()
+            .skip(3)
+            .find_first(|t| t.value == 100);
+        assert_eq!(found.map(|t| t.value), Some(100));
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn windows_exact_chunks_and_inclusive_ranges() {
+    let pool = pool();
+    let n = scaled(5000, 200);
+    let values: Vec<u32> = (0..u32::try_from(n).unwrap()).collect();
+    pool.install(|| {
+        for size in [1, 2, 3, 100, n - 1, n, n + 1] {
+            let got: Vec<&[u32]> = values.par_windows(size).collect();
+            assert_eq!(
+                got,
+                values.windows(size).collect::<Vec<_>>(),
+                "windows {size}"
+            );
+            let got: Vec<&[u32]> = values.par_windows(size).take(3).collect();
+            assert_eq!(got, values.windows(size).take(3).collect::<Vec<_>>());
+            let got: Vec<&[u32]> = values.par_chunks_exact(size).collect();
+            assert_eq!(
+                got,
+                values.chunks_exact(size).collect::<Vec<_>>(),
+                "chunks_exact {size}"
+            );
+        }
+        let mut target = values.clone();
+        target.par_chunks_exact_mut(3).for_each(|c| c.fill(0));
+        let rest = values.len() % 3;
+        assert!(target[..values.len() - rest].iter().all(|&x| x == 0));
+        assert_eq!(
+            &target[values.len() - rest..],
+            &values[values.len() - rest..]
+        );
+
+        assert_eq!((0..=255u8).into_par_iter().count(), 256);
+        assert_eq!(
+            (-128..=127i8).into_par_iter().map(i32::from).sum::<i32>(),
+            -128
+        );
+        assert_eq!((5..=5u64).into_par_iter().collect::<Vec<_>>(), [5]);
+        #[allow(clippy::reversed_empty_ranges)]
+        let empty = (6..=5u64).into_par_iter().count();
+        assert_eq!(empty, 0);
+        let big = u128::MAX - 10;
+        assert_eq!((big..=u128::MAX).into_par_iter().count(), 11);
+        assert_eq!((big..u128::MAX).into_par_iter().max(), Some(u128::MAX - 1));
+        assert_eq!((-3..3i128).into_par_iter().sum::<i128>(), -3);
+        assert_eq!(
+            (1..=n as u64).into_par_iter().sum::<u64>(),
+            (1..=n as u64).sum()
+        );
+    });
+}
+
+#[test]
 fn owned_items_are_moved_or_dropped_exactly_once() {
     let pool = pool();
     let n = scaled(3000, 130);

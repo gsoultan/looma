@@ -53,12 +53,13 @@ use core::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub use adapters::{
-    Cloned, Copied, Enumerate, Filter, FilterMap, Fold, Map, MapInit, MinLen, WithCancel, Zip,
+    Cloned, Copied, Enumerate, Filter, FilterMap, Fold, Map, MapInit, MinLen, Skip, StepBy, Take,
+    WithCancel, Zip,
 };
 pub use collect::FromParallelIterator;
 pub use sources::{
     Chunks, ChunksMut, IntoIter, IntoParallelRefIterator, IntoParallelRefMutIterator, Iter,
-    IterMut, ParallelSlice, ParallelSliceMut, RangeIter,
+    IterMut, ParallelSlice, ParallelSliceMut, RangeIter, Windows,
 };
 
 use crate::CancelToken;
@@ -790,6 +791,47 @@ pub trait IndexedParallelIterator: ParallelIterator {
     /// ```
     fn with_min_len(self, min: usize) -> MinLen<Self> {
         MinLen::new(self, min)
+    }
+
+    /// Keeps the first `n` items. Owned items after them are dropped.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let first: Vec<u32> = (0..100u32).into_par_iter().take(3).collect();
+    /// assert_eq!(first, [0, 1, 2]);
+    /// ```
+    fn take(self, n: usize) -> Take<Self> {
+        Take::new(self, n)
+    }
+
+    /// Skips the first `n` items. Owned skipped items are dropped right
+    /// away.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let rest: Vec<u32> = (0..5u32).into_par_iter().skip(3).collect();
+    /// assert_eq!(rest, [3, 4]);
+    /// ```
+    fn skip(self, n: usize) -> Skip<Self> {
+        Skip::new(self, n)
+    }
+
+    /// Yields the first item and then every `step`-th one.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let every_third: Vec<u32> = (0..10u32).into_par_iter().step_by(3).collect();
+    /// assert_eq!(every_third, [0, 3, 6, 9]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `step` is 0.
+    fn step_by(self, step: usize) -> StepBy<Self> {
+        StepBy::new(self, step)
     }
 
     /// Walks two indexed iterators in lockstep, stopping at the shorter.
