@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-use std::sync::atomic::{AtomicU32, Ordering, fence};
+use super::atomic::{AtomicU32, Ordering, fence, seq_cst_fence_for_loom};
 
 use super::{CachePadded, SpinPolicy, futex};
 
@@ -28,6 +28,7 @@ impl EpochSignal {
         // waiter: either it sees the new epoch before sleeping, or we see
         // its `sleepers` increment and wake it.
         self.epoch.fetch_add(1, Ordering::SeqCst);
+        seq_cst_fence_for_loom();
         if self.sleepers.load(Ordering::SeqCst) != 0 {
             futex::wake_all(&self.epoch);
         }
@@ -67,6 +68,7 @@ impl EpochSignal {
         }
         loop {
             self.sleepers.fetch_add(1, Ordering::SeqCst);
+            seq_cst_fence_for_loom();
             if self.epoch.load(Ordering::SeqCst) == seen {
                 // Returns at once if the epoch moved after the check above;
                 // the kernel compares the value atomically with going to sleep.
@@ -111,5 +113,74 @@ mod tests {
         let signal = EpochSignal::default();
         signal.advance();
         assert_eq!(signal.wait_for_change(0, NO_SPIN), 1);
+    }
+}
+
+/// Exhaustive interleaving checks of the sleep and wake-up handshakes with
+/// loom: `RUSTFLAGS="--cfg loom" cargo test --release --lib loom`. A lost
+/// wake-up shows up as a deadlock.
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicBool, Ordering};
+    use loom::thread;
+
+    use super::{EpochSignal, SpinPolicy};
+
+    /// Skip spinning so the waiters go straight to the futex path.
+    const NO_SPIN: SpinPolicy = SpinPolicy {
+        spin: std::time::Duration::ZERO,
+        yields: 0,
+    };
+
+    /// A worker waiting for a new round always sees `advance`.
+    #[test]
+    fn advance_wakes_a_waiting_worker() {
+        loom::model(|| {
+            let signal = Arc::new(EpochSignal::default());
+            let worker = {
+                let signal = Arc::clone(&signal);
+                thread::spawn(move || signal.wait_for_change(0, NO_SPIN))
+            };
+            signal.advance();
+            assert_eq!(worker.join().unwrap(), 1);
+        });
+    }
+
+    /// Two workers waiting for the same round both wake.
+    #[test]
+    fn advance_wakes_every_waiting_worker() {
+        loom::model(|| {
+            let signal = Arc::new(EpochSignal::default());
+            let spawn = || {
+                let signal = Arc::clone(&signal);
+                thread::spawn(move || signal.wait_for_change(0, NO_SPIN))
+            };
+            let (a, b) = (spawn(), spawn());
+            signal.advance();
+            assert_eq!(a.join().unwrap(), 1);
+            assert_eq!(b.join().unwrap(), 1);
+        });
+    }
+
+    /// A helper sleeping until work appears (`wait_unless`) always sees
+    /// the state change announced by `notify_sleepers`.
+    #[test]
+    fn notify_sleepers_wakes_a_helper() {
+        loom::model(|| {
+            let signal = Arc::new(EpochSignal::default());
+            let ready = Arc::new(AtomicBool::new(false));
+            let helper = {
+                let (signal, ready) = (Arc::clone(&signal), Arc::clone(&ready));
+                thread::spawn(move || {
+                    while !ready.load(Ordering::Acquire) {
+                        signal.wait_unless(|| ready.load(Ordering::Acquire));
+                    }
+                })
+            };
+            ready.store(true, Ordering::Release);
+            signal.notify_sleepers();
+            helper.join().unwrap();
+        });
     }
 }
