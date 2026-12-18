@@ -205,8 +205,8 @@ pub use api::{
 pub mod prelude {
     pub use crate::iter::{
         FromParallelIterator, IndexedParallelIterator, IntoParallelIterator,
-        IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator, ParallelSlice,
-        ParallelSliceMut,
+        IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelExtend, ParallelIterator,
+        ParallelSlice, ParallelSliceMut,
     };
 }
 pub use pool::{BuildError, ThreadPool, ThreadPoolBuilder, with_max_threads};

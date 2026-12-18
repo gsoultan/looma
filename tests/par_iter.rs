@@ -752,6 +752,66 @@ fn windows_exact_chunks_and_inclusive_ranges() {
 }
 
 #[test]
+fn collect_into_other_collections_extend_unzip_and_partition() {
+    use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+
+    let pool = pool();
+    let n = scaled(10_000, 300);
+    pool.install(|| {
+        let map: HashMap<usize, usize> = (0..n).into_par_iter().map(|i| (i % 100, i)).collect();
+        // Later pairs win, as with sequential collect.
+        let expected: HashMap<usize, usize> = (0..n).map(|i| (i % 100, i)).collect();
+        assert_eq!(map, expected);
+        let set: HashSet<usize> = (0..n).into_par_iter().map(|i| i % 7).collect();
+        assert_eq!(set.len(), 7);
+        let tree: BTreeMap<usize, usize> = (0..n).into_par_iter().map(|i| (i, i * 2)).collect();
+        assert_eq!(tree.len(), n);
+        let tree_set: BTreeSet<usize> = (0..n).into_par_iter().filter(|i| i % 3 == 0).collect();
+        assert_eq!(tree_set.first(), Some(&0));
+        let heap: BinaryHeap<usize> = (0..n).into_par_iter().collect();
+        assert_eq!(heap.peek(), Some(&(n - 1)));
+        let deque: VecDeque<usize> = (0..n).into_par_iter().collect();
+        assert!(deque.iter().copied().eq(0..n));
+        let boxed: Box<[usize]> = (0..n).into_par_iter().collect();
+        assert_eq!(boxed.len(), n);
+
+        let words = ["par", "allel", " ", "strings"];
+        let joined: String = words.par_iter().copied().collect();
+        assert_eq!(joined, "parallel strings");
+        let owned: String = words.par_iter().map(|w| w.to_uppercase()).collect();
+        assert_eq!(owned, "PARALLEL STRINGS");
+        let chars: String = joined
+            .chars()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .filter(|c| *c != 'l')
+            .collect();
+        assert_eq!(chars, "parae strings");
+
+        // par_extend, exact and filtered.
+        let mut target = vec![usize::MAX; 3];
+        target.par_extend((0..n).into_par_iter());
+        target.par_extend((0..n).into_par_iter().filter(|i| i % 2 == 1));
+        let mut expected = vec![usize::MAX; 3];
+        expected.extend(0..n);
+        expected.extend((0..n).filter(|i| i % 2 == 1));
+        assert_eq!(target, expected);
+
+        let (left, right): (Vec<usize>, VecDeque<String>) =
+            (0..n).into_par_iter().map(|i| (i, i.to_string())).unzip();
+        assert_eq!(left, (0..n).collect::<Vec<_>>());
+        assert_eq!(
+            right.back().map(String::as_str),
+            Some((n - 1).to_string().as_str())
+        );
+        let (even, odd): (Vec<usize>, Vec<usize>) =
+            (0..n).into_par_iter().partition(|i| i % 2 == 0);
+        assert_eq!(even, (0..n).filter(|i| i % 2 == 0).collect::<Vec<_>>());
+        assert_eq!(odd, (0..n).filter(|i| i % 2 == 1).collect::<Vec<_>>());
+    });
+}
+
+#[test]
 fn owned_items_are_moved_or_dropped_exactly_once() {
     let pool = pool();
     let n = scaled(3000, 130);
