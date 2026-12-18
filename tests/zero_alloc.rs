@@ -226,6 +226,6 @@ fn main() {
         "parallel calls allocated {allocations} times"
     );
     println!(
-        "zero_alloc: ok (0 allocations across 6200 parallel calls, including parallel iterators, early exits, cancellation, nested joins, nested loops, deterministic reductions and thread budgets)"
+        "zero_alloc: ok (0 allocations across 200 rounds of every non-allocating API, including parallel iterators, sorts, early exits, fallible consumers, cancellation, nested joins, nested loops, deterministic reductions and thread budgets)"
     );
 }
