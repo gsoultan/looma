@@ -289,7 +289,10 @@ fn min_and_max_by_key_call_the_key_once_per_item() {
         assert_eq!(max.map(|x| key_of(&x)), expected_max.map(|x| key_of(&x)));
         assert_eq!(calls.swap(0, Ordering::Relaxed), values.len());
 
-        let floats: Vec<f64> = values.iter().map(|&x| (f64::from(u32::try_from(x).unwrap()) - 300.5).abs()).collect();
+        let floats: Vec<f64> = values
+            .iter()
+            .map(|&x| (f64::from(u32::try_from(x).unwrap()) - 300.5).abs())
+            .collect();
         assert_eq!(floats.par_iter().min_by(|a, b| a.total_cmp(b)), Some(&0.5));
         let largest = floats.iter().copied().fold(f64::MIN, f64::max);
         assert_eq!(
@@ -298,6 +301,67 @@ fn min_and_max_by_key_call_the_key_once_per_item() {
         );
         let empty: [f64; 0] = [];
         assert_eq!(empty.par_iter().min_by(|a, b| a.total_cmp(b)), None);
+    });
+}
+
+#[test]
+fn with_min_len_keeps_small_inputs_on_the_calling_thread() {
+    let pool = pool();
+    let values: Vec<u64> = (0..scaled(10_000, 300) as u64).collect();
+    let me = std::thread::current().id();
+    pool.install(|| {
+        // Every item on the calling thread: the whole input is one piece.
+        let other_threads = AtomicUsize::new(0);
+        let sum: u64 = values
+            .par_iter()
+            .with_min_len(values.len())
+            .map(|&x| {
+                if std::thread::current().id() != me {
+                    other_threads.fetch_add(1, Ordering::Relaxed);
+                }
+                x
+            })
+            .sum();
+        assert_eq!(sum, values.iter().sum::<u64>());
+        assert_eq!(other_threads.into_inner(), 0);
+
+        // With pieces of at least a third of the input, at most three
+        // threads take part.
+        let min = values.len().div_ceil(3);
+        let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        for _ in 0..20 {
+            values.par_iter().with_min_len(min).for_each(|_| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+            });
+        }
+        assert!(threads.into_inner().unwrap().len() <= 3);
+
+        // Results are unchanged through adapters, zip and collect.
+        let doubled: Vec<u64> = values.par_iter().with_min_len(97).map(|x| x * 2).collect();
+        assert_eq!(doubled, values.iter().map(|x| x * 2).collect::<Vec<_>>());
+        let evens = values
+            .par_iter()
+            .copied()
+            .with_min_len(1000)
+            .filter(|x| x % 2 == 0)
+            .count();
+        assert_eq!(evens, values.len().div_ceil(2));
+        let dot: u64 = values
+            .par_iter()
+            .with_min_len(500)
+            .zip(&values)
+            .map(|(a, b)| a * b)
+            .sum();
+        assert_eq!(dot, values.iter().map(|x| x * x).sum::<u64>());
+        assert_eq!(
+            values
+                .par_iter()
+                .with_min_len(64)
+                .position_first(|&x| x == 777),
+            values.iter().position(|&x| x == 777)
+        );
+        // `0` behaves like `1`.
+        assert_eq!(values.par_iter().with_min_len(0).count(), values.len());
     });
 }
 

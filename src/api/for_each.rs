@@ -36,7 +36,16 @@ impl ThreadPool {
     where
         F: Fn(Range<usize>) + Sync,
     {
-        self.split(range, &|| (), &|(), piece| f(piece), &|()| {});
+        self.for_each_range_min(range, 1, f);
+    }
+
+    /// [`for_each_range`](Self::for_each_range) with pieces of at least
+    /// `min_len` items.
+    pub(crate) fn for_each_range_min<F>(&self, range: Range<usize>, min_len: usize, f: F)
+    where
+        F: Fn(Range<usize>) + Sync,
+    {
+        self.split_min(range, min_len, &|| (), &|(), piece| f(piece), &|()| {});
     }
 
     /// Calls `f` on every element of `items`, in parallel.
