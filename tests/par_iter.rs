@@ -366,6 +366,73 @@ fn with_min_len_keeps_small_inputs_on_the_calling_thread() {
 }
 
 #[test]
+fn map_init_for_each_init_and_fold() {
+    let pool = pool();
+    let values: Vec<u64> = (0..scaled(100_000, 500) as u64).collect();
+    pool.install(|| {
+        // map_init: per-piece state, results in order, init called at
+        // least once and far fewer times than there are items.
+        let inits = AtomicUsize::new(0);
+        let tagged: Vec<(u64, u64)> = values
+            .par_iter()
+            .map_init(
+                || {
+                    inits.fetch_add(1, Ordering::Relaxed);
+                    0u64
+                },
+                |seen, &x| {
+                    *seen += 1;
+                    (x, *seen)
+                },
+            )
+            .collect();
+        assert_eq!(tagged.iter().map(|t| t.0).collect::<Vec<_>>(), values);
+        assert!(tagged.iter().all(|t| t.1 >= 1));
+        let inits = inits.into_inner();
+        assert!(
+            inits >= 1 && (cfg!(miri) || inits < values.len() / 10),
+            "{inits} inits"
+        );
+
+        // for_each_init visits every item once.
+        let hits: Vec<AtomicUsize> = values.iter().map(|_| AtomicUsize::new(0)).collect();
+        values
+            .par_iter()
+            .for_each_init(Vec::<u64>::new, |scratch, &x| {
+                scratch.push(x);
+                hits[usize::try_from(x).unwrap()].fetch_add(1, Ordering::Relaxed);
+            });
+        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+
+        // fold then reduce, sum and collect.
+        let expected: u64 = values.iter().sum();
+        let folded = values.par_iter().fold(|| 0u64, |acc, &x| acc + x);
+        assert_eq!(folded.reduce(|| 0, |a, b| a + b), expected);
+        let sum: u64 = values.par_iter().fold(|| 0u64, |acc, &x| acc + x).sum();
+        assert_eq!(sum, expected);
+        let partials: Vec<Vec<u64>> = values
+            .par_iter()
+            .filter(|&&x| x % 7 == 0)
+            .fold(Vec::new, |mut acc, &x| {
+                acc.push(x);
+                acc
+            })
+            .collect();
+        let flat: Vec<u64> = partials.into_iter().flatten().collect();
+        assert_eq!(
+            flat,
+            values
+                .iter()
+                .copied()
+                .filter(|x| x % 7 == 0)
+                .collect::<Vec<_>>()
+        );
+        let empty: [u64; 0] = [];
+        assert_eq!(empty.par_iter().fold(|| 1u64, |a, _| a).count(), 0);
+    });
+}
+
+#[test]
 fn owned_items_are_moved_or_dropped_exactly_once() {
     let pool = pool();
     let n = scaled(3000, 130);

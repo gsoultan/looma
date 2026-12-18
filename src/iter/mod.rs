@@ -52,7 +52,9 @@ use core::iter::{Product, Sum};
 use core::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub use adapters::{Cloned, Copied, Enumerate, Filter, FilterMap, Map, MinLen, WithCancel, Zip};
+pub use adapters::{
+    Cloned, Copied, Enumerate, Filter, FilterMap, Fold, Map, MapInit, MinLen, WithCancel, Zip,
+};
 pub use collect::FromParallelIterator;
 pub use sources::{
     Chunks, ChunksMut, IntoIter, IntoParallelRefIterator, IntoParallelRefMutIterator, Iter,
@@ -182,6 +184,87 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(Self::Item) -> R + Sync,
     {
         Map::new(self, f)
+    }
+
+    /// Transforms every item with `f`, which also gets mutable access to
+    /// a state made by `init`.
+    ///
+    /// Use it for scratch buffers, random number generators or anything
+    /// else that is expensive to create per item. `init` runs once per
+    /// piece of work, so a thread may create several states; never rely on
+    /// how many.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let words = ["looma", "parallel", "iterators"];
+    /// let upper: Vec<String> = words
+    ///     .par_iter()
+    ///     .map_init(String::new, |buffer, word| {
+    ///         buffer.clear();
+    ///         buffer.extend(word.chars().map(|c| c.to_ascii_uppercase()));
+    ///         buffer.clone()
+    ///     })
+    ///     .collect();
+    /// assert_eq!(upper, ["LOOMA", "PARALLEL", "ITERATORS"]);
+    /// ```
+    fn map_init<Init, S, F, R>(self, init: Init, f: F) -> MapInit<Self, Init, F>
+    where
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, Self::Item) -> R + Sync,
+    {
+        MapInit::new(self, init, f)
+    }
+
+    /// Calls `f` on every item with mutable access to a state made by
+    /// `init`, which runs once per piece of work. See
+    /// [`map_init`](Self::map_init).
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    ///
+    /// let total = AtomicU64::new(0);
+    /// (0..10_000u64).into_par_iter().for_each_init(Vec::new, |scratch, x| {
+    ///     scratch.clear();
+    ///     scratch.push(x);
+    ///     total.fetch_add(scratch[0], Ordering::Relaxed);
+    /// });
+    /// assert_eq!(total.into_inner(), 49_995_000);
+    /// ```
+    fn for_each_init<Init, S, F>(self, init: Init, f: F)
+    where
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, Self::Item) + Sync,
+    {
+        self.map_init(init, f).for_each(|()| {});
+    }
+
+    /// Folds the items of each piece of work into an accumulator that
+    /// starts at `identity()`, and yields the accumulators.
+    ///
+    /// Follow it with a consumer that combines them, usually
+    /// [`reduce`](Self::reduce) or [`sum`](Self::sum). How many
+    /// accumulators there are depends on how the work was split, so
+    /// `fold` must give the same final result for any split.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// // Count words longer than 4 letters, with one counter per piece.
+    /// let words = ["a", "parallel", "fold", "accumulates", "counts"];
+    /// let long: usize = words
+    ///     .par_iter()
+    ///     .fold(|| 0usize, |count, w| count + usize::from(w.len() > 4))
+    ///     .sum();
+    /// assert_eq!(long, 3);
+    /// ```
+    fn fold<Id, F, T>(self, identity: Id, fold: F) -> Fold<Self, Id, F>
+    where
+        Id: Fn() -> T + Sync,
+        F: Fn(T, Self::Item) -> T + Sync,
+    {
+        Fold::new(self, identity, fold)
     }
 
     /// Keeps the items for which `predicate` returns `true`.

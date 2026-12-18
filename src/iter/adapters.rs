@@ -61,6 +61,94 @@ where
     }
 }
 
+/// See [`ParallelIterator::map_init`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct MapInit<I, Init, F> {
+    base: I,
+    init: Init,
+    f: F,
+}
+
+impl<I, Init, F> MapInit<I, Init, F> {
+    pub(super) fn new(base: I, init: Init, f: F) -> Self {
+        Self { base, init, f }
+    }
+}
+
+impl<I, Init, S, F, R> ParallelIterator for MapInit<I, Init, F>
+where
+    I: ParallelIterator,
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, I::Item) -> R + Sync,
+{
+    type Item = R;
+    const EXACT: bool = I::EXACT;
+
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
+    }
+
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
+    }
+
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
+        let mut state = (self.init)();
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(Internal, range) }.map(move |item| (self.f)(&mut state, item))
+    }
+}
+
+impl<I, Init, S, F, R> IndexedParallelIterator for MapInit<I, Init, F>
+where
+    I: IndexedParallelIterator,
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, I::Item) -> R + Sync,
+{
+    fn truncate(&mut self, _: Internal, len: usize) {
+        self.base.truncate(Internal, len);
+    }
+}
+
+/// See [`ParallelIterator::fold`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct Fold<I, Id, F> {
+    base: I,
+    identity: Id,
+    op: F,
+}
+
+impl<I, Id, F> Fold<I, Id, F> {
+    pub(super) fn new(base: I, identity: Id, op: F) -> Self {
+        Self { base, identity, op }
+    }
+}
+
+impl<I, Id, F, T> ParallelIterator for Fold<I, Id, F>
+where
+    I: ParallelIterator,
+    Id: Fn() -> T + Sync,
+    F: Fn(T, I::Item) -> T + Sync,
+{
+    type Item = T;
+
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
+    }
+
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
+    }
+
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
+        // SAFETY: forwarded from our caller.
+        let items = unsafe { self.base.piece(Internal, range) };
+        core::iter::once(items.fold((self.identity)(), &self.op))
+    }
+}
+
 /// See [`ParallelIterator::filter`].
 #[derive(Clone, Debug)]
 #[must_use = "parallel iterators do nothing until a consumer is called"]
