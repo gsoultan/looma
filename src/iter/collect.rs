@@ -300,7 +300,15 @@ where
         )
     });
     runs.sort_unstable_by_key(|run| run.start);
-    let mut result = Vec::with_capacity(runs.iter().map(|run| run.items.len()).sum());
+    let total: usize = runs.iter().map(|run| run.items.len()).sum();
+    let mut runs = runs.into_iter();
+    // The first run's buffer becomes the result, so its items are not
+    // copied again; with one run (small inputs) nothing is.
+    let Some(first) = runs.next() else {
+        return Vec::new();
+    };
+    let mut result = first.items;
+    result.reserve_exact(total - result.len());
     for run in runs {
         result.extend(run.items);
     }
