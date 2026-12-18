@@ -61,6 +61,18 @@ pub use sources::{
 
 use crate::CancelToken;
 use crate::pool;
+use sealed::Internal;
+
+/// Keeps the traits' internal methods out of reach of other crates.
+mod sealed {
+    /// Passed to the internal methods of [`ParallelIterator`] and
+    /// [`IndexedParallelIterator`](super::IndexedParallelIterator). Other
+    /// crates cannot name this type, so they can neither call those methods
+    /// nor implement the traits, which keeps them free to change.
+    #[derive(Clone, Copy, Debug)]
+    #[allow(unreachable_pub)]
+    pub struct Internal;
+}
 
 /// Base items searched between two checks of the shared "found" flag by
 /// the early-exit consumers. Small enough to stop quickly, large enough
@@ -92,8 +104,21 @@ impl<I: ParallelIterator> IntoParallelIterator for I {
 
 /// An iterator whose items are processed in parallel.
 ///
-/// See the [module docs](self) for an overview. The two hidden required
-/// methods describe the source; everything else is provided.
+/// See the [module docs](self) for an overview.
+///
+/// The trait is sealed: its implementations are the sources and adapters
+/// in this module, and other crates cannot add their own. To process
+/// another collection, collect references to its items into a `Vec` or
+/// use an index range.
+///
+/// ```compile_fail
+/// use looma::prelude::*;
+///
+/// struct Mine;
+/// impl ParallelIterator for Mine {
+///     type Item = u32;
+/// }
+/// ```
 #[must_use = "parallel iterators do nothing until a consumer is called"]
 pub trait ParallelIterator: Sized + Sync {
     /// The type of item this iterator yields.
@@ -106,18 +131,18 @@ pub trait ParallelIterator: Sized + Sync {
 
     /// Number of base indices of the source.
     #[doc(hidden)]
-    fn base_len(&self) -> usize;
+    fn base_len(&self, _: Internal) -> usize;
 
     /// A sequential iterator over the items that come from the base
     /// indices in `range`.
     ///
     /// # Safety
     ///
-    /// `range` must lie within `0..self.base_len()`, and over the whole
+    /// `range` must lie within `0..self.base_len(Internal)`, and over the whole
     /// life of `self` no base index may be requested more than once.
     /// Sources that hand out `&mut` or owned items rely on this.
     #[doc(hidden)]
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = Self::Item>;
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = Self::Item>;
 
     /// Calls `f` on every item.
     ///
@@ -133,9 +158,9 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(Self::Item) + Sync,
     {
         pool::with_current(|pool| {
-            pool.for_each_range(0..self.base_len(), |range| {
+            pool.for_each_range(0..self.base_len(Internal), |range| {
                 // SAFETY: the pool passes every index exactly once.
-                unsafe { self.piece(range) }.for_each(&f);
+                unsafe { self.piece(Internal, range) }.for_each(&f);
             });
         });
     }
@@ -229,7 +254,7 @@ pub trait ParallelIterator: Sized + Sync {
             &self,
             &identity,
             // SAFETY: see `fold_reduce`.
-            &|acc, range| unsafe { self.piece(range) }.fold(acc, &op),
+            &|acc, range| unsafe { self.piece(Internal, range) }.fold(acc, &op),
             &op,
         )
     }
@@ -248,7 +273,7 @@ pub trait ParallelIterator: Sized + Sync {
             &|| core::iter::empty::<Self::Item>().sum::<S>(),
             &|acc, range| {
                 // SAFETY: see `fold_reduce`.
-                let piece = unsafe { self.piece(range) };
+                let piece = unsafe { self.piece(Internal, range) };
                 [acc, piece.sum::<S>()].into_iter().sum()
             },
             &|a, b| [a, b].into_iter().sum(),
@@ -265,7 +290,7 @@ pub trait ParallelIterator: Sized + Sync {
             &|| core::iter::empty::<Self::Item>().product::<P>(),
             &|acc, range| {
                 // SAFETY: see `fold_reduce`.
-                let piece = unsafe { self.piece(range) };
+                let piece = unsafe { self.piece(Internal, range) };
                 [acc, piece.product::<P>()].into_iter().product()
             },
             &|a, b| [a, b].into_iter().product(),
@@ -278,7 +303,7 @@ pub trait ParallelIterator: Sized + Sync {
             &self,
             &|| 0,
             // SAFETY: see `fold_reduce`.
-            &|acc, range| acc + unsafe { self.piece(range) }.count(),
+            &|acc, range| acc + unsafe { self.piece(Internal, range) }.count(),
             &|a, b| a + b,
         )
     }
@@ -289,7 +314,7 @@ pub trait ParallelIterator: Sized + Sync {
     where
         Self::Item: Ord + Send,
     {
-        self.select(|candidate, best| candidate < best)
+        self.select(Internal, |candidate, best| candidate < best)
     }
 
     /// Returns the largest item, or `None` if the iterator is empty.
@@ -298,7 +323,7 @@ pub trait ParallelIterator: Sized + Sync {
     where
         Self::Item: Ord + Send,
     {
-        self.select(|candidate, best| candidate > best)
+        self.select(Internal, |candidate, best| candidate > best)
     }
 
     /// Returns the item with the smallest key, or `None` if the iterator
@@ -342,7 +367,7 @@ pub trait ParallelIterator: Sized + Sync {
         Self::Item: Send,
         F: Fn(&Self::Item, &Self::Item) -> core::cmp::Ordering + Sync,
     {
-        self.select(|candidate, best| compare(candidate, best).is_lt())
+        self.select(Internal, |candidate, best| compare(candidate, best).is_lt())
     }
 
     /// Returns the largest item according to `compare`, or `None` if the
@@ -353,12 +378,12 @@ pub trait ParallelIterator: Sized + Sync {
         Self::Item: Send,
         F: Fn(&Self::Item, &Self::Item) -> core::cmp::Ordering + Sync,
     {
-        self.select(|candidate, best| compare(candidate, best).is_gt())
+        self.select(Internal, |candidate, best| compare(candidate, best).is_gt())
     }
 
     /// Keeps the item that `better(candidate, best)` prefers.
     #[doc(hidden)]
-    fn select<B>(self, better: B) -> Option<Self::Item>
+    fn select<B>(self, _: Internal, better: B) -> Option<Self::Item>
     where
         Self::Item: Send,
         B: Fn(&Self::Item, &Self::Item) -> bool + Sync,
@@ -371,7 +396,7 @@ pub trait ParallelIterator: Sized + Sync {
             &self,
             &|| None,
             // SAFETY: see `fold_reduce`.
-            &|acc, range| unsafe { self.piece(range) }.fold(acc, pick),
+            &|acc, range| unsafe { self.piece(Internal, range) }.fold(acc, pick),
             &|a, b| match b {
                 Some(b) => pick(a, b),
                 None => a,
@@ -417,7 +442,7 @@ pub trait ParallelIterator: Sized + Sync {
     {
         search(&self, false, &|block| {
             // SAFETY: see `search`.
-            let item = unsafe { self.piece(block.clone()) }.find(&predicate)?;
+            let item = unsafe { self.piece(Internal, block.clone()) }.find(&predicate)?;
             Some((block.start, item))
         })
         .map(|(_, item)| item)
@@ -440,7 +465,7 @@ pub trait ParallelIterator: Sized + Sync {
     {
         search(&self, true, &|block| {
             // SAFETY: see `search`.
-            let item = unsafe { self.piece(block.clone()) }.find(&predicate)?;
+            let item = unsafe { self.piece(Internal, block.clone()) }.find(&predicate)?;
             Some((block.start, item))
         })
         .map(|(_, item)| item)
@@ -454,7 +479,7 @@ pub trait ParallelIterator: Sized + Sync {
     {
         search(&self, false, &|block| {
             // SAFETY: see `search`.
-            let found = unsafe { self.piece(block.clone()) }.any(&predicate);
+            let found = unsafe { self.piece(Internal, block.clone()) }.any(&predicate);
             found.then_some((block.start, ()))
         })
         .is_some()
@@ -478,12 +503,12 @@ pub trait ParallelIterator: Sized + Sync {
 pub trait IndexedParallelIterator: ParallelIterator {
     /// Shortens the iterator to its first `len` items, dropping the rest.
     #[doc(hidden)]
-    fn truncate(&mut self, len: usize);
+    fn truncate(&mut self, _: Internal, len: usize);
 
     /// Number of items.
     #[must_use]
     fn len(&self) -> usize {
-        self.base_len()
+        self.base_len(Internal)
     }
 
     /// Whether the iterator has no items.
@@ -549,7 +574,7 @@ pub trait IndexedParallelIterator: ParallelIterator {
     {
         search(&self, false, &|block| {
             // SAFETY: see `search`.
-            let offset = unsafe { self.piece(block.clone()) }.position(&predicate)?;
+            let offset = unsafe { self.piece(Internal, block.clone()) }.position(&predicate)?;
             Some((block.start + offset, block.start + offset))
         })
         .map(|(_, index)| index)
@@ -570,7 +595,7 @@ pub trait IndexedParallelIterator: ParallelIterator {
     {
         search(&self, true, &|block| {
             // SAFETY: see `search`.
-            let offset = unsafe { self.piece(block.clone()) }.position(&predicate)?;
+            let offset = unsafe { self.piece(Internal, block.clone()) }.position(&predicate)?;
             Some((block.start + offset, block.start + offset))
         })
         .map(|(_, index)| index)
@@ -599,7 +624,7 @@ where
         &|acc, range| {
             // SAFETY: `fold_reduce` passes every base index exactly once,
             // and `iter` is borrowed from the consumer that owns it.
-            unsafe { iter.piece(range) }
+            unsafe { iter.piece(Internal, range) }
                 .map(|item| (key(&item), item))
                 .fold(acc, pick)
         },
@@ -626,7 +651,7 @@ where
     I: ParallelIterator,
     T: Send,
 {
-    pool::with_current(|pool| pool.fold_reduce(0..iter.base_len(), identity, fold, reduce))
+    pool::with_current(|pool| pool.fold_reduce(0..iter.base_len(Internal), identity, fold, reduce))
 }
 
 /// Shared engine of the early-exit consumers.
@@ -656,7 +681,7 @@ where
     };
     pool::with_current(|pool| {
         pool.fold_reduce(
-            0..iter.base_len(),
+            0..iter.base_len(Internal),
             || None,
             |mut best, range| {
                 let mut start = range.start;
@@ -666,7 +691,7 @@ where
                     if start >= limit.load(Ordering::Relaxed) {
                         // SAFETY: these indices were not requested yet, and
                         // will not be: the loop ends here.
-                        drop(unsafe { iter.piece(start..range.end) });
+                        drop(unsafe { iter.piece(Internal, start..range.end) });
                         break;
                     }
                     let block = start..range.end.min(start + SEARCH_BLOCK);

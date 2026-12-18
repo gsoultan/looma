@@ -9,7 +9,7 @@
 
 use core::ops::Range;
 
-use super::{IndexedParallelIterator, ParallelIterator};
+use super::{IndexedParallelIterator, Internal, ParallelIterator};
 use crate::CancelToken;
 
 /// Items yielded between two checks of the token by [`WithCancel`].
@@ -37,13 +37,13 @@ where
     type Item = R;
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self) -> usize {
-        self.base.base_len()
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = R> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
         // SAFETY: forwarded from our caller.
-        unsafe { self.base.piece(range) }.map(&self.f)
+        unsafe { self.base.piece(Internal, range) }.map(&self.f)
     }
 }
 
@@ -52,8 +52,8 @@ where
     I: IndexedParallelIterator,
     F: Fn(I::Item) -> R + Sync,
 {
-    fn truncate(&mut self, len: usize) {
-        self.base.truncate(len);
+    fn truncate(&mut self, _: Internal, len: usize) {
+        self.base.truncate(Internal, len);
     }
 }
 
@@ -78,13 +78,13 @@ where
 {
     type Item = I::Item;
 
-    fn base_len(&self) -> usize {
-        self.base.base_len()
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         // SAFETY: forwarded from our caller.
-        unsafe { self.base.piece(range) }.filter(&self.predicate)
+        unsafe { self.base.piece(Internal, range) }.filter(&self.predicate)
     }
 }
 
@@ -109,13 +109,13 @@ where
 {
     type Item = R;
 
-    fn base_len(&self) -> usize {
-        self.base.base_len()
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = R> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
         // SAFETY: forwarded from our caller.
-        unsafe { self.base.piece(range) }.filter_map(&self.f)
+        unsafe { self.base.piece(Internal, range) }.filter_map(&self.f)
     }
 }
 
@@ -140,13 +140,13 @@ where
     type Item = T;
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self) -> usize {
-        self.base.base_len()
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = T> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
         // SAFETY: forwarded from our caller.
-        unsafe { self.base.piece(range) }.copied()
+        unsafe { self.base.piece(Internal, range) }.copied()
     }
 }
 
@@ -155,8 +155,8 @@ where
     I: IndexedParallelIterator<Item = &'a T>,
     T: Copy + 'a,
 {
-    fn truncate(&mut self, len: usize) {
-        self.base.truncate(len);
+    fn truncate(&mut self, _: Internal, len: usize) {
+        self.base.truncate(Internal, len);
     }
 }
 
@@ -181,13 +181,13 @@ where
     type Item = T;
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self) -> usize {
-        self.base.base_len()
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = T> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
         // SAFETY: forwarded from our caller.
-        unsafe { self.base.piece(range) }.cloned()
+        unsafe { self.base.piece(Internal, range) }.cloned()
     }
 }
 
@@ -196,8 +196,8 @@ where
     I: IndexedParallelIterator<Item = &'a T>,
     T: Clone + 'a,
 {
-    fn truncate(&mut self, len: usize) {
-        self.base.truncate(len);
+    fn truncate(&mut self, _: Internal, len: usize) {
+        self.base.truncate(Internal, len);
     }
 }
 
@@ -218,21 +218,27 @@ impl<I: IndexedParallelIterator> ParallelIterator for Enumerate<I> {
     type Item = (usize, I::Item);
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self) -> usize {
-        self.base.base_len()
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = (usize, I::Item)> {
+    unsafe fn piece(
+        &self,
+        _: Internal,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (usize, I::Item)> {
         // An indexed iterator yields one item per base index, in order, so
         // the base indices are the item indices.
         // SAFETY: forwarded from our caller.
-        range.clone().zip(unsafe { self.base.piece(range) })
+        range
+            .clone()
+            .zip(unsafe { self.base.piece(Internal, range) })
     }
 }
 
 impl<I: IndexedParallelIterator> IndexedParallelIterator for Enumerate<I> {
-    fn truncate(&mut self, len: usize) {
-        self.base.truncate(len);
+    fn truncate(&mut self, _: Internal, len: usize) {
+        self.base.truncate(Internal, len);
     }
 }
 
@@ -248,9 +254,9 @@ impl<A: IndexedParallelIterator, B: IndexedParallelIterator> Zip<A, B> {
     pub(super) fn new(mut a: A, mut b: B) -> Self {
         // Cut both sides to the common length now, so that the surplus
         // items of an owning source are dropped rather than never visited.
-        let len = a.base_len().min(b.base_len());
-        a.truncate(len);
-        b.truncate(len);
+        let len = a.base_len(Internal).min(b.base_len(Internal));
+        a.truncate(Internal, len);
+        b.truncate(Internal, len);
         Self { a, b }
     }
 }
@@ -259,21 +265,29 @@ impl<A: IndexedParallelIterator, B: IndexedParallelIterator> ParallelIterator fo
     type Item = (A::Item, B::Item);
     const EXACT: bool = A::EXACT && B::EXACT;
 
-    fn base_len(&self) -> usize {
-        self.a.base_len().min(self.b.base_len())
+    fn base_len(&self, _: Internal) -> usize {
+        self.a.base_len(Internal).min(self.b.base_len(Internal))
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = (A::Item, B::Item)> {
+    unsafe fn piece(
+        &self,
+        _: Internal,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (A::Item, B::Item)> {
         // SAFETY: forwarded from our caller; `range` is within both sides
         // because `base_len` is the smaller of the two.
-        unsafe { self.a.piece(range.clone()).zip(self.b.piece(range)) }
+        unsafe {
+            self.a
+                .piece(Internal, range.clone())
+                .zip(self.b.piece(Internal, range))
+        }
     }
 }
 
 impl<A: IndexedParallelIterator, B: IndexedParallelIterator> IndexedParallelIterator for Zip<A, B> {
-    fn truncate(&mut self, len: usize) {
-        self.a.truncate(len);
-        self.b.truncate(len);
+    fn truncate(&mut self, _: Internal, len: usize) {
+        self.a.truncate(Internal, len);
+        self.b.truncate(Internal, len);
     }
 }
 
@@ -294,14 +308,14 @@ impl<'t, I> WithCancel<'t, I> {
 impl<I: ParallelIterator> ParallelIterator for WithCancel<'_, I> {
     type Item = I::Item;
 
-    fn base_len(&self) -> usize {
-        self.base.base_len()
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         UntilCancelled {
             // SAFETY: forwarded from our caller.
-            inner: unsafe { self.base.piece(range) },
+            inner: unsafe { self.base.piece(Internal, range) },
             token: self.token,
             until_check: 0,
         }

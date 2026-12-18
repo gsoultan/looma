@@ -10,7 +10,7 @@ use core::ptr::NonNull;
 use core::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use super::{IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
 
 /// `par_iter()` for anything whose shared reference converts into a
 /// parallel iterator: slices, `Vec`s, arrays.
@@ -134,17 +134,17 @@ impl<'a, T: Sync> ParallelIterator for Iter<'a, T> {
     type Item = &'a T;
     const EXACT: bool = true;
 
-    fn base_len(&self) -> usize {
+    fn base_len(&self, _: Internal) -> usize {
         self.slice.len()
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = &'a T> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a T> {
         self.slice[range].iter()
     }
 }
 
 impl<T: Sync> IndexedParallelIterator for Iter<'_, T> {
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, _: Internal, len: usize) {
         self.slice = &self.slice[..len.min(self.slice.len())];
     }
 }
@@ -228,11 +228,11 @@ impl<'a, T: Send> ParallelIterator for IterMut<'a, T> {
     type Item = &'a mut T;
     const EXACT: bool = true;
 
-    fn base_len(&self) -> usize {
+    fn base_len(&self, _: Internal) -> usize {
         self.slice.len
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = &'a mut T> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a mut T> {
         // SAFETY: our caller requests every index at most once and within
         // bounds, so the ranges are in bounds and disjoint.
         unsafe { self.slice.part(range) }.iter_mut()
@@ -240,7 +240,7 @@ impl<'a, T: Send> ParallelIterator for IterMut<'a, T> {
 }
 
 impl<T: Send> IndexedParallelIterator for IterMut<'_, T> {
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, _: Internal, len: usize) {
         self.slice.len = len.min(self.slice.len);
     }
 }
@@ -305,17 +305,17 @@ impl<'a, T: Sync> ParallelIterator for Chunks<'a, T> {
     type Item = &'a [T];
     const EXACT: bool = true;
 
-    fn base_len(&self) -> usize {
+    fn base_len(&self, _: Internal) -> usize {
         self.slice.len().div_ceil(self.chunk_size)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = &'a [T]> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a [T]> {
         self.slice[chunk_items(&range, self.chunk_size, self.slice.len())].chunks(self.chunk_size)
     }
 }
 
 impl<T: Sync> IndexedParallelIterator for Chunks<'_, T> {
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, _: Internal, len: usize) {
         self.slice = &self.slice[chunk_items(&(0..len), self.chunk_size, self.slice.len())];
     }
 }
@@ -333,11 +333,11 @@ impl<'a, T: Send> ParallelIterator for ChunksMut<'a, T> {
     type Item = &'a mut [T];
     const EXACT: bool = true;
 
-    fn base_len(&self) -> usize {
+    fn base_len(&self, _: Internal) -> usize {
         self.slice.len.div_ceil(self.chunk_size)
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = &'a mut [T]> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a mut [T]> {
         let items = chunk_items(&range, self.chunk_size, self.slice.len);
         // SAFETY: our caller requests every chunk index at most once and
         // within bounds; distinct chunk indices cover disjoint item ranges
@@ -347,7 +347,7 @@ impl<'a, T: Send> ParallelIterator for ChunksMut<'a, T> {
 }
 
 impl<T: Send> IndexedParallelIterator for ChunksMut<'_, T> {
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, _: Internal, len: usize) {
         self.slice.len = chunk_items(&(0..len), self.chunk_size, self.slice.len).end;
     }
 }
@@ -388,11 +388,11 @@ impl<T: Send> ParallelIterator for IntoIter<T> {
     type Item = T;
     const EXACT: bool = true;
 
-    fn base_len(&self) -> usize {
+    fn base_len(&self, _: Internal) -> usize {
         self.len
     }
 
-    unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = T> {
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
         debug_assert!(range.start <= range.end && range.end <= self.len);
         // Relaxed: only read by `drop`, which has exclusive access.
         self.started.store(true, Ordering::Relaxed);
@@ -405,7 +405,7 @@ impl<T: Send> ParallelIterator for IntoIter<T> {
 }
 
 impl<T: Send> IndexedParallelIterator for IntoIter<T> {
-    fn truncate(&mut self, len: usize) {
+    fn truncate(&mut self, _: Internal, len: usize) {
         if len >= self.len {
             return;
         }
@@ -509,14 +509,14 @@ macro_rules! range_iter {
             type Item = $int;
             const EXACT: bool = true;
 
-            fn base_len(&self) -> usize {
+            fn base_len(&self, _: Internal) -> usize {
                 self.len
             }
 
             // The offsets are below `len`, which was computed from a range
             // of this integer type, so the casts and additions are exact.
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_lossless)]
-            unsafe fn piece(&self, range: Range<usize>) -> impl Iterator<Item = $int> {
+            unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = $int> {
                 let start = self.start.wrapping_add(range.start as $int);
                 let end = self.start.wrapping_add(range.end as $int);
                 start..end
@@ -524,7 +524,7 @@ macro_rules! range_iter {
         }
 
         impl IndexedParallelIterator for RangeIter<$int> {
-            fn truncate(&mut self, len: usize) {
+            fn truncate(&mut self, _: Internal, len: usize) {
                 self.len = len.min(self.len);
             }
         }
