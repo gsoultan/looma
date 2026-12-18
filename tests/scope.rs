@@ -80,6 +80,47 @@ fn tasks_can_use_parallel_calls() {
     assert_eq!(sums, [499_500, 999_000, 1_498_500, 1_998_000]);
 }
 
+/// Regression test for a deadlock: a thread running a task stole a helper
+/// lane while waiting in the task's nested `join`, another thread stole
+/// half of that lane and slept until the scope finished, and the task
+/// waited for that half. It hung in about one run in five of
+/// `tasks_can_use_parallel_calls` on a 14-core Linux VM.
+#[test]
+fn tasks_with_parallel_calls_never_wait_on_sleeping_helpers() {
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchdog = {
+        let done = std::sync::Arc::clone(&done);
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !done.load(Ordering::Relaxed) {
+                if start.elapsed() > std::time::Duration::from_secs(60) {
+                    eprintln!("scope deadlocked: tasks wait on sleeping helpers");
+                    std::process::abort();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        })
+    };
+    for threads in [3, 4, 8] {
+        let pool = pool(threads);
+        for _ in 0..100 {
+            let total = AtomicUsize::new(0);
+            pool.scope(|s| {
+                for k in 1..=4 {
+                    let total = &total;
+                    s.spawn(move |_| {
+                        let sum = looma::map_reduce(0..1000, || 0, |i| i * k, |a, b| a + b);
+                        total.fetch_add(sum, Ordering::Relaxed);
+                    });
+                }
+            });
+            assert_eq!(total.load(Ordering::Relaxed), 499_500 * 10);
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    watchdog.join().unwrap();
+}
+
 #[test]
 fn scopes_nest_inside_parallel_calls() {
     let pool = pool(4);

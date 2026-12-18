@@ -64,6 +64,11 @@ impl Cores {
         cores
     }
 
+    /// The CPUs in the set, in ascending order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.count).filter_map(|index| self.get(index))
+    }
+
     /// The CPU for worker `index` (wrapping), or `None` when pinning is off.
     pub(super) fn get(&self, index: usize) -> Option<usize> {
         if self.count == 0 {
