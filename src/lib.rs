@@ -196,9 +196,9 @@ mod stats;
 mod sync;
 
 pub use api::{
-    BroadcastContext, CancelToken, broadcast, fold_reduce, fold_reduce_deterministic, for_each,
-    for_each_index, for_each_mut, for_each_range, for_each_range_cancellable,
-    for_each_subslice_mut, join, map_reduce, map_reduce_deterministic, run_all,
+    BroadcastContext, CancelToken, Scope, broadcast, fold_reduce, fold_reduce_deterministic,
+    for_each, for_each_index, for_each_mut, for_each_range, for_each_range_cancellable,
+    for_each_subslice_mut, join, map_reduce, map_reduce_deterministic, run_all, scope,
 };
 
 /// The traits needed to use parallel iterators: `use looma::prelude::*;`.

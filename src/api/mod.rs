@@ -13,6 +13,7 @@ mod cancel;
 mod for_each;
 mod join;
 mod reduce;
+mod scope;
 
 pub use batch::run_all;
 pub use broadcast::{BroadcastContext, broadcast};
@@ -20,3 +21,4 @@ pub use cancel::{CancelToken, for_each_range_cancellable};
 pub use for_each::{for_each, for_each_index, for_each_mut, for_each_range, for_each_subslice_mut};
 pub use join::join;
 pub use reduce::{fold_reduce, fold_reduce_deterministic, map_reduce, map_reduce_deterministic};
+pub use scope::{Scope, scope};
