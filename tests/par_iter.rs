@@ -269,6 +269,39 @@ fn zip_truncates_every_indexed_iterator_to_the_shorter_side() {
 }
 
 #[test]
+fn min_and_max_by_key_call_the_key_once_per_item() {
+    let pool = pool();
+    let values: Vec<u64> = (0..scaled(100_000, 500) as u64).collect();
+    let calls = AtomicUsize::new(0);
+    let key = |x: &&u64| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        (**x).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    };
+    let expected_min = values.iter().min_by_key(|x| key(x)).copied();
+    let expected_max = values.iter().max_by_key(|x| key(x)).copied();
+    calls.store(0, Ordering::Relaxed);
+    pool.install(|| {
+        let key_of = |x: &u64| x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let min = values.par_iter().min_by_key(key).copied();
+        assert_eq!(min.map(|x| key_of(&x)), expected_min.map(|x| key_of(&x)));
+        assert_eq!(calls.swap(0, Ordering::Relaxed), values.len());
+        let max = values.par_iter().max_by_key(key).copied();
+        assert_eq!(max.map(|x| key_of(&x)), expected_max.map(|x| key_of(&x)));
+        assert_eq!(calls.swap(0, Ordering::Relaxed), values.len());
+
+        let floats: Vec<f64> = values.iter().map(|&x| (x as f64 - 300.5).abs()).collect();
+        assert_eq!(floats.par_iter().min_by(|a, b| a.total_cmp(b)), Some(&0.5));
+        let largest = floats.iter().copied().fold(f64::MIN, f64::max);
+        assert_eq!(
+            floats.par_iter().max_by(|a, b| a.total_cmp(b)),
+            Some(&largest)
+        );
+        let empty: [f64; 0] = [];
+        assert_eq!(empty.par_iter().min_by(|a, b| a.total_cmp(b)), None);
+    });
+}
+
+#[test]
 fn owned_items_are_moved_or_dropped_exactly_once() {
     let pool = pool();
     let n = scaled(3000, 130);

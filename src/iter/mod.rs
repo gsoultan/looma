@@ -303,24 +303,57 @@ pub trait ParallelIterator: Sized + Sync {
 
     /// Returns the item with the smallest key, or `None` if the iterator
     /// is empty. Among equal minima, which one is returned is unspecified.
+    ///
+    /// `key` is called once per item.
     fn min_by_key<K, F>(self, key: F) -> Option<Self::Item>
     where
         Self::Item: Send,
-        K: Ord,
+        K: Ord + Send,
         F: Fn(&Self::Item) -> K + Sync,
     {
-        self.select(|candidate, best| key(candidate) < key(best))
+        select_by_key(&self, &key, |candidate, best| candidate < best)
     }
 
     /// Returns the item with the largest key, or `None` if the iterator
     /// is empty. Among equal maxima, which one is returned is unspecified.
+    ///
+    /// `key` is called once per item.
     fn max_by_key<K, F>(self, key: F) -> Option<Self::Item>
     where
         Self::Item: Send,
-        K: Ord,
+        K: Ord + Send,
         F: Fn(&Self::Item) -> K + Sync,
     {
-        self.select(|candidate, best| key(candidate) > key(best))
+        select_by_key(&self, &key, |candidate, best| candidate > best)
+    }
+
+    /// Returns the smallest item according to `compare`, or `None` if the
+    /// iterator is empty. Among equal minima, which one is returned is
+    /// unspecified.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let values = [2.5f64, -1.0, 7.25];
+    /// assert_eq!(values.par_iter().min_by(|a, b| a.total_cmp(b)), Some(&-1.0));
+    /// ```
+    fn min_by<F>(self, compare: F) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        F: Fn(&Self::Item, &Self::Item) -> core::cmp::Ordering + Sync,
+    {
+        self.select(|candidate, best| compare(candidate, best).is_lt())
+    }
+
+    /// Returns the largest item according to `compare`, or `None` if the
+    /// iterator is empty. Among equal maxima, which one is returned is
+    /// unspecified.
+    fn max_by<F>(self, compare: F) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        F: Fn(&Self::Item, &Self::Item) -> core::cmp::Ordering + Sync,
+    {
+        self.select(|candidate, best| compare(candidate, best).is_gt())
     }
 
     /// Keeps the item that `better(candidate, best)` prefers.
@@ -542,6 +575,40 @@ pub trait IndexedParallelIterator: ParallelIterator {
         })
         .map(|(_, index)| index)
     }
+}
+
+/// Keeps the item whose key `better(candidate_key, best_key)` prefers,
+/// computing each item's key once.
+fn select_by_key<I, K>(
+    iter: &I,
+    key: &(impl Fn(&I::Item) -> K + Sync),
+    better: impl Fn(&K, &K) -> bool + Sync,
+) -> Option<I::Item>
+where
+    I: ParallelIterator,
+    I::Item: Send,
+    K: Send,
+{
+    let pick = |best: Option<(K, I::Item)>, candidate: (K, I::Item)| match best {
+        Some(best) if !better(&candidate.0, &best.0) => Some(best),
+        _ => Some(candidate),
+    };
+    fold_reduce(
+        iter,
+        &|| None,
+        &|acc, range| {
+            // SAFETY: `fold_reduce` passes every base index exactly once,
+            // and `iter` is borrowed from the consumer that owns it.
+            unsafe { iter.piece(range) }
+                .map(|item| (key(&item), item))
+                .fold(acc, pick)
+        },
+        &|a, b| match b {
+            Some(b) => pick(a, b),
+            None => a,
+        },
+    )
+    .map(|(_, item)| item)
 }
 
 /// Folds base ranges into a per-thread accumulator and reduces those.
