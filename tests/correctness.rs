@@ -193,6 +193,69 @@ fn concurrent_submitters_share_one_pool() {
 }
 
 #[test]
+fn a_call_from_another_thread_does_not_wait_for_a_busy_pool() {
+    use std::sync::atomic::AtomicBool;
+
+    let pool = ThreadPool::builder().num_threads(4).build().unwrap();
+    let other_done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Holds the pool until the other thread's calls have finished.
+        scope.spawn(|| {
+            pool.for_each_index(0..4, |_| {
+                while !other_done.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            });
+        });
+        scope.spawn(|| {
+            // Give the first call a moment to start; correctness does not
+            // depend on it.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let n = size(100_000);
+            for _ in 0..3 {
+                let sum = pool.map_reduce(0..n, || 0, |i| i, |a, b| a + b);
+                assert_eq!(sum, n * (n - 1) / 2);
+                let (a, b) = pool.join(|| 1, || 2);
+                assert_eq!((a, b), (1, 2));
+                let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+                pool.for_each_index(0..n, |i| {
+                    hits[i].fetch_add(1, Ordering::Relaxed);
+                });
+                assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+            }
+            other_done.store(true, Ordering::Release);
+        });
+    });
+}
+
+#[test]
+fn concurrent_submitters_with_mixed_calls() {
+    let pool = ThreadPool::builder().num_threads(4).build().unwrap();
+    std::thread::scope(|scope| {
+        for t in 0..6 {
+            let pool = &pool;
+            scope.spawn(move || {
+                for round in 0..if cfg!(miri) { 3 } else { 100 } {
+                    let n = [10, 1000, size(50_000)][(t + round) % 3];
+                    let sum =
+                        pool.fold_reduce(0..n, || 0, |acc, r| acc + r.sum::<usize>(), |a, b| a + b);
+                    assert_eq!(sum, n * (n - 1) / 2);
+                    let nested = pool.map_reduce(
+                        0..8,
+                        || 0,
+                        |r| pool.map_reduce(0..n, || 0, |i| i + r, |a, b| a + b),
+                        |a, b| a + b,
+                    );
+                    assert_eq!(nested, 8 * (n * (n - 1) / 2) + n * 28);
+                    let det = pool.map_reduce_deterministic(0..n, 64, || 0, |i| i, |a, b| a + b);
+                    assert_eq!(det, n * (n - 1) / 2);
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn many_back_to_back_rounds() {
     let pool = ThreadPool::builder()
         .num_threads(4)

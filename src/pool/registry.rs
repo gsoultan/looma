@@ -5,7 +5,7 @@ use std::any::Any;
 use std::cell::UnsafeCell;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use super::ThreadPool;
 use super::context::{self, NestedGuard};
@@ -103,6 +103,23 @@ impl Registry {
             registry: self,
             _guard: guard,
         }
+    }
+
+    /// Like [`begin`](Self::begin), but returns `None` instead of waiting
+    /// if another thread is running rounds on this registry.
+    pub(crate) fn try_begin<'r>(&'r self, pool: &'r ThreadPool) -> Option<Session<'r>> {
+        debug_assert!(core::ptr::eq(pool.registry(), self));
+        let guard = match self.submit.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        self.owner
+            .store(core::ptr::from_ref(pool).cast_mut(), Ordering::Release);
+        Some(Session {
+            registry: self,
+            _guard: guard,
+        })
     }
 
     /// The pool handle that started the round this thread is taking part in.
