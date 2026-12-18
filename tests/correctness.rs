@@ -269,3 +269,58 @@ fn loops_longer_than_u32_max_run_in_several_rounds() {
         assert_eq!(max_end.into_inner(), len);
     }
 }
+
+#[test]
+fn thread_names_and_start_and_exit_handlers() {
+    use std::sync::{Arc, Mutex};
+
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let exited = Arc::new(AtomicUsize::new(0));
+    let pool = {
+        let started = Arc::clone(&started);
+        let exited = Arc::clone(&exited);
+        ThreadPool::builder()
+            .num_threads(4)
+            .thread_name(|i| format!("worker #{i}"))
+            .start_handler(move |i| started.lock().unwrap().push(i))
+            .exit_handler(move |_| {
+                exited.fetch_add(1, Ordering::Relaxed);
+            })
+            .build()
+            .unwrap()
+    };
+    let names = Mutex::new(Vec::new());
+    pool.broadcast(|ctx| {
+        if ctx.index() > 0 {
+            let name = std::thread::current().name().map(str::to_owned);
+            names.lock().unwrap().push((ctx.index(), name));
+        }
+    });
+    let mut names = names.into_inner().unwrap();
+    names.sort();
+    assert_eq!(
+        names,
+        (1..4)
+            .map(|i| (i, Some(format!("worker #{i}"))))
+            .collect::<Vec<_>>()
+    );
+    // Every worker ran its start handler before taking part in the call.
+    let mut seen = started.lock().unwrap().clone();
+    seen.sort_unstable();
+    assert_eq!(seen, [1, 2, 3]);
+    assert_eq!(exited.load(Ordering::Relaxed), 0);
+    drop(pool);
+    assert_eq!(exited.load(Ordering::Relaxed), 3);
+
+    // Default names.
+    let pool = ThreadPool::builder().num_threads(2).build().unwrap();
+    pool.broadcast(|ctx| {
+        if ctx.index() == 1 {
+            assert_eq!(std::thread::current().name(), Some("looma-1"));
+        }
+    });
+    assert!(
+        format!("{:?}", ThreadPool::builder().thread_name(|_| String::new()))
+            .contains("thread_name: true")
+    );
+}
