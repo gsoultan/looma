@@ -3,6 +3,7 @@
 
 //! Scoped tasks of different shapes: the one part of looma that allocates.
 
+use core::cell::Cell;
 use core::marker::PhantomData;
 use std::any::Any;
 use std::collections::VecDeque;
@@ -11,6 +12,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use crate::pool::{self, ThreadPool};
+
+thread_local! {
+    /// Scope tasks running on this thread, counting tasks under tasks.
+    static TASKS_RUNNING_HERE: Cell<usize> = const { Cell::new(0) };
+}
 
 type Task<'scope> = Box<dyn FnOnce(&Scope<'scope>) + Send + 'scope>;
 
@@ -91,7 +97,10 @@ impl<'scope> Scope<'scope> {
     }
 
     fn run(&self, task: Task<'scope>) {
-        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| task(self))) {
+        TASKS_RUNNING_HERE.set(TASKS_RUNNING_HERE.get() + 1);
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| task(self)));
+        TASKS_RUNNING_HERE.set(TASKS_RUNNING_HERE.get() - 1);
+        if let Err(payload) = outcome {
             self.record_panic(payload);
         }
         self.finish_one();
@@ -110,12 +119,18 @@ impl<'scope> Scope<'scope> {
     /// scope's own thread and by each helper; a thread with nothing to run
     /// spins briefly, then sleeps until a task is queued or the last one
     /// finishes.
-    fn work(&self) {
+    ///
+    /// A helper that this thread picked up while a scope task further down
+    /// its stack waits for stolen work must not sleep: that task cannot
+    /// finish until the helper returns, so waiting for every task would
+    /// deadlock. Such a helper leaves as soon as the queue is empty.
+    fn work(&self, is_helper: bool) {
+        let may_sleep = !is_helper || TASKS_RUNNING_HERE.get() == 0;
         loop {
             while let Some(task) = self.pop() {
                 self.run(task);
             }
-            if self.is_finished() {
+            if self.is_finished() || !may_sleep {
                 return;
             }
             if self
@@ -141,7 +156,7 @@ impl<'scope> Scope<'scope> {
 /// Starts `lanes` helpers through nested `join`s, which idle threads steal.
 fn help_in_lanes(pool: &ThreadPool, scope: &Scope<'_>, lanes: usize) {
     if lanes <= 1 {
-        scope.work();
+        scope.work(true);
     } else {
         let half = lanes / 2;
         pool.join(
@@ -194,7 +209,7 @@ impl ThreadPool {
             || {
                 let result = panic::catch_unwind(AssertUnwindSafe(|| op(&scope)));
                 scope.finish_one();
-                scope.work();
+                scope.work(false);
                 result
             },
             || {
