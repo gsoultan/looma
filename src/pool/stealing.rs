@@ -13,10 +13,12 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use core::ops::Range;
+
 use super::stack_job::{JobHeader, StackJob};
 use crate::sched::{JobDeque, Steal};
 use crate::stats::{IdleTimer, Stats};
-use crate::sync::{CachePadded, EpochSignal, SpinPolicy};
+use crate::sync::{Arrivals, CachePadded, EpochSignal, Groups, SpinPolicy};
 
 /// Deque capacity per participant. Each pending entry is one level of
 /// `join` nesting on that thread, so this is far more than real recursion
@@ -25,6 +27,21 @@ const DEQUE_CAPACITY: usize = 1024;
 
 thread_local! {
     static RNG: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    /// Stolen jobs running on this thread: each has an owner blocked in
+    /// `join` until it returns.
+    static STOLEN_RUNNING: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Stolen jobs that are running on this thread, nested in one another.
+/// Each one's owner waits for it, so code running here must not block on
+/// anything those owners have yet to do.
+pub(crate) fn stolen_jobs_running() -> usize {
+    STOLEN_RUNNING.get()
+}
+
+/// `range` cut off at `count`.
+fn clip(range: Range<usize>, count: usize) -> Range<usize> {
+    range.start.min(count)..range.end.min(count)
 }
 
 /// A per-thread xorshift generator, seeded from the thread's stack address.
@@ -48,7 +65,9 @@ fn next_random() -> usize {
 pub(crate) struct Stealing {
     deques: Box<[CachePadded<JobDeque<JobHeader>>]>,
     /// Participants that finished their share of the current round.
-    finished: CachePadded<AtomicUsize>,
+    finished: Arrivals,
+    /// Participants on the same NUMA node, which thieves try first.
+    nodes: Groups,
     /// Participants taking part in the current round: `0..active`.
     active: AtomicUsize,
     /// Wakes idle participants when work is pushed or the round completes.
@@ -56,12 +75,15 @@ pub(crate) struct Stealing {
 }
 
 impl Stealing {
-    pub(crate) fn new(participants: usize) -> Self {
+    /// `nodes` groups participants by NUMA node.
+    pub(crate) fn new(nodes: Groups) -> Self {
+        let participants = nodes.participants();
         Self {
             deques: (0..participants)
                 .map(|_| CachePadded::new(JobDeque::with_capacity(DEQUE_CAPACITY)))
                 .collect(),
-            finished: CachePadded::new(AtomicUsize::new(0)),
+            finished: Arrivals::new(nodes.clone()),
+            nodes,
             active: AtomicUsize::new(participants),
             activity: EpochSignal::default(),
         }
@@ -76,7 +98,7 @@ impl Stealing {
     /// Prepares for a round with participants `0..active`. Must not race
     /// with `finish_and_help`.
     pub(crate) fn reset_round(&self, active: usize) {
-        self.finished.store(0, Ordering::Relaxed);
+        self.finished.reset(0..active);
         self.active.store(active, Ordering::Relaxed);
     }
 
@@ -88,7 +110,7 @@ impl Stealing {
     }
 
     fn all_finished(&self) -> bool {
-        self.finished.load(Ordering::Acquire) == self.participants()
+        self.finished.all_arrived()
     }
 
     fn work_available(&self, me: usize) -> bool {
@@ -96,16 +118,23 @@ impl Stealing {
             .any(|victim| self.deques[victim].has_entries())
     }
 
-    /// Participant indices other than `me`, starting at a pseudo-random
-    /// one so that thieves spread out instead of all hitting one victim.
+    /// Participant indices other than `me`: first those on `me`'s NUMA
+    /// node, then the rest, each part starting at a pseudo-random index so
+    /// that thieves spread out instead of all hitting one victim.
     fn others(&self, me: usize) -> impl Iterator<Item = usize> {
         let count = self.participants();
-        let start = if count > 2 {
-            next_random() % (count - 1)
-        } else {
-            0
+        let near = clip(self.nodes.peers(me), count);
+        let random = next_random();
+        let rotate = move |range: Range<usize>| {
+            let len = range.len();
+            let start = if len > 1 { random % len } else { 0 };
+            (0..len).map(move |offset| range.start + (start + offset) % len)
         };
-        (0..count - 1).map(move |offset| (me + 1 + (start + offset) % (count - 1)) % count)
+        let far_before = 0..near.start;
+        let far_after = near.end..count;
+        rotate(near)
+            .filter(move |&victim| victim != me)
+            .chain(rotate(far_after).chain(rotate(far_before)))
     }
 
     /// Tries to take one job from another participant.
@@ -130,11 +159,14 @@ impl Stealing {
         match self.steal(me) {
             Some(job) => {
                 stats.of(me).job_steal();
+                STOLEN_RUNNING.set(STOLEN_RUNNING.get() + 1);
                 // SAFETY: a deque entry points to a live, unexecuted
                 // `StackJob` whose owner is blocked in `join` until the job
                 // is done or popped back, and the successful steal makes us
-                // its only executor.
+                // its only executor. Never unwinds: stolen jobs catch their
+                // own panics.
                 unsafe { JobHeader::execute(job) };
+                STOLEN_RUNNING.set(STOLEN_RUNNING.get() - 1);
                 // The job's owner may be asleep waiting for it.
                 self.activity.notify_sleepers();
                 true
@@ -147,9 +179,13 @@ impl Stealing {
     /// Helps run other participants' nested jobs until every participant
     /// has finished, so no stolen job can still be running afterwards.
     pub(crate) fn finish_and_help(&self, me: usize, spin: SpinPolicy, stats: &Stats) {
-        self.finished.fetch_add(1, Ordering::SeqCst);
+        self.finished.arrive(me);
         // Helpers sleeping on `all_finished` re-check it after this wake-up.
-        // Costs one atomic load when nobody sleeps, the common case.
+        // Costs one atomic load when nobody sleeps, the common case. Every
+        // arrival notifies, not just the last: a helper woken early is
+        // spinning again by the time the last one arrives, which keeps a
+        // futex wake-up off the end of the round when some participant ran
+        // late (measured: 120 µs instead of 2 µs per round at 12 threads).
         self.activity.notify_sleepers();
         loop {
             if self.run_one_stolen(me, stats) {
