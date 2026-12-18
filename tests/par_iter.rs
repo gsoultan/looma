@@ -289,7 +289,7 @@ fn min_and_max_by_key_call_the_key_once_per_item() {
         assert_eq!(max.map(|x| key_of(&x)), expected_max.map(|x| key_of(&x)));
         assert_eq!(calls.swap(0, Ordering::Relaxed), values.len());
 
-        let floats: Vec<f64> = values.iter().map(|&x| (x as f64 - 300.5).abs()).collect();
+        let floats: Vec<f64> = values.iter().map(|&x| (f64::from(u32::try_from(x).unwrap()) - 300.5).abs()).collect();
         assert_eq!(floats.par_iter().min_by(|a, b| a.total_cmp(b)), Some(&0.5));
         let largest = floats.iter().copied().fold(f64::MIN, f64::max);
         assert_eq!(

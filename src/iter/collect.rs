@@ -6,7 +6,7 @@
 use core::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{IntoParallelIterator, ParallelIterator};
+use super::{Internal, IntoParallelIterator, ParallelIterator};
 use crate::pool;
 
 /// Conversion from a [`ParallelIterator`], used by
@@ -60,7 +60,7 @@ where
     I: ParallelIterator,
     I::Item: Send,
 {
-    let len = iter.base_len();
+    let len = iter.base_len(Internal);
     target.clear();
     target.reserve(len);
     let buffer = SendPtr(target.as_mut_ptr());
@@ -70,7 +70,7 @@ where
             let mut count = 0;
             // SAFETY: the pool passes every index exactly once, and `iter`
             // is borrowed from the consumer that owns it.
-            let items = unsafe { iter.piece(range.clone()) };
+            let items = unsafe { iter.piece(Internal, range.clone()) };
             for (index, item) in range.zip(items) {
                 // SAFETY: `index < len <= capacity`, and each index belongs
                 // to exactly one piece, so this slot is in bounds and
@@ -112,12 +112,12 @@ where
 {
     let mut runs: Vec<Run<I::Item>> = pool::with_current(|pool| {
         pool.fold_reduce(
-            0..iter.base_len(),
+            0..iter.base_len(Internal),
             Vec::new,
             |mut runs: Vec<Run<I::Item>>, range| {
                 // SAFETY: `fold_reduce` passes every index exactly once,
                 // and `iter` is borrowed from the consumer that owns it.
-                let items = unsafe { iter.piece(range.clone()) };
+                let items = unsafe { iter.piece(Internal, range.clone()) };
                 match runs.last_mut() {
                     Some(run) if run.end == range.start => {
                         run.end = range.end;
