@@ -165,6 +165,77 @@ pub trait ParallelSliceMut<T: Send> {
     ///
     /// Panics if `chunk_size` is 0.
     fn par_chunks_exact_mut(&mut self, chunk_size: usize) -> ChunksMut<'_, T>;
+
+    /// Sorts the slice in parallel, keeping equal items in their order.
+    ///
+    /// Like [`slice::sort`], this allocates a buffer. Blocks are sorted in
+    /// parallel and then merged pairwise.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut values: Vec<u32> = (0..100_000).rev().collect();
+    /// values.par_sort();
+    /// assert!(values.is_sorted());
+    /// ```
+    fn par_sort(&mut self)
+    where
+        T: Ord,
+    {
+        self.par_sort_by(T::cmp);
+    }
+
+    /// Sorts the slice in parallel with a comparator, keeping equal items
+    /// in their order. See [`par_sort`](Self::par_sort).
+    fn par_sort_by<F>(&mut self, compare: F)
+    where
+        F: Fn(&T, &T) -> core::cmp::Ordering + Sync;
+
+    /// Sorts the slice in parallel by a key, keeping equal items in their
+    /// order. `key` is called about twice per comparison.
+    fn par_sort_by_key<K, F>(&mut self, key: F)
+    where
+        K: Ord,
+        F: Fn(&T) -> K + Sync,
+    {
+        self.par_sort_by(|a, b| key(a).cmp(&key(b)));
+    }
+
+    /// Sorts the slice in parallel without keeping equal items in order.
+    ///
+    /// Allocation-free: the slice is split at its median and both halves
+    /// are sorted with `join`, down to blocks sorted with
+    /// [`slice::sort_unstable`].
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut values: Vec<u64> = (0..100_000u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+    /// values.par_sort_unstable();
+    /// assert!(values.is_sorted());
+    /// ```
+    fn par_sort_unstable(&mut self)
+    where
+        T: Ord,
+    {
+        self.par_sort_unstable_by(T::cmp);
+    }
+
+    /// Sorts the slice in parallel with a comparator, without keeping
+    /// equal items in order. See [`par_sort_unstable`](Self::par_sort_unstable).
+    fn par_sort_unstable_by<F>(&mut self, compare: F)
+    where
+        F: Fn(&T, &T) -> core::cmp::Ordering + Sync;
+
+    /// Sorts the slice in parallel by a key, without keeping equal items in
+    /// order. `key` is called about twice per comparison.
+    fn par_sort_unstable_by_key<K, F>(&mut self, key: F)
+    where
+        K: Ord,
+        F: Fn(&T) -> K + Sync,
+    {
+        self.par_sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+    }
 }
 
 impl<T: Send> ParallelSliceMut<T> for [T] {
@@ -183,6 +254,20 @@ impl<T: Send> ParallelSliceMut<T> for [T] {
             slice: RawSliceMut::new(&mut self[..exact]),
             chunk_size,
         }
+    }
+
+    fn par_sort_by<F>(&mut self, compare: F)
+    where
+        F: Fn(&T, &T) -> core::cmp::Ordering + Sync,
+    {
+        super::sort::stable(self, &compare);
+    }
+
+    fn par_sort_unstable_by<F>(&mut self, compare: F)
+    where
+        F: Fn(&T, &T) -> core::cmp::Ordering + Sync,
+    {
+        super::sort::unstable(self, &compare);
     }
 }
 

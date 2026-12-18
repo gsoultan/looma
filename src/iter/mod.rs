@@ -46,6 +46,7 @@
 
 mod adapters;
 mod collect;
+mod sort;
 mod sources;
 
 use core::iter::{Product, Sum};
