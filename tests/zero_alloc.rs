@@ -86,6 +86,31 @@ fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64
         data.par_iter()
             .map(|x| x.wrapping_add(1))
             .collect_into_vec(collected);
+        black_box(data.par_iter().min_by(Ord::cmp));
+        black_box(
+            data.par_iter()
+                .with_min_len(4096)
+                .copied()
+                .reduce(|| 0, u64::wrapping_add),
+        );
+        black_box(
+            data.par_iter()
+                .map_init(
+                    || 0u64,
+                    |state, &x| {
+                        *state += 1;
+                        x ^ *state
+                    },
+                )
+                .reduce(|| 0, u64::wrapping_add),
+        );
+        data.par_iter()
+            .for_each_init(|| [0u64; 4], |scratch, &x| scratch[0] = black_box(x));
+        black_box(
+            data.par_iter()
+                .fold(|| 0u64, |acc, &x| acc.wrapping_add(x))
+                .reduce(|| 0, u64::wrapping_add),
+        );
 
         // Early exits, hit and miss.
         let needle = data[data.len() / 2];
