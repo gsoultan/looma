@@ -6,11 +6,12 @@ use std::cell::UnsafeCell;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::Instant;
 
 use super::ThreadPool;
 use super::context::{self, NestedGuard};
 use super::job::JobRef;
-use super::stealing::Stealing;
+use super::stealing::{Finish, Stealing};
 use crate::sched::StealRange;
 use crate::stats::{IdleTimer, Stats};
 use crate::sync::{CachePadded, CountLatch, EpochSignal, Groups, SpinPolicy};
@@ -32,6 +33,10 @@ pub(crate) struct Registry {
     /// participants, for per-call thread budgets). Published like `job`.
     active: AtomicUsize,
     terminate: AtomicBool,
+    /// Set when the submitter finished a round last, so that waking the
+    /// workers asleep in it was left for the next round (see `Finish::Last`).
+    /// Only the submitter touches it, under the submit lock.
+    deferred_wake: AtomicBool,
     /// The pool handle whose call is running the current round, so that
     /// nested calls can find their pool. Written by the submitter under the
     /// `submit` lock; only meaningful while a round is running, when that
@@ -80,6 +85,7 @@ impl Registry {
             job: UnsafeCell::new(None),
             active: AtomicUsize::new(participants),
             terminate: AtomicBool::new(false),
+            deferred_wake: AtomicBool::new(false),
             owner: AtomicPtr::new(core::ptr::null_mut()),
             panic: Mutex::new(None),
             submit: Mutex::new(()),
@@ -167,6 +173,8 @@ impl Registry {
     pub(crate) fn terminate(&self) {
         self.terminate.store(true, Ordering::Release);
         self.signal.advance();
+        // Workers released from the last round may still sleep there.
+        self.stealing.wake_sleepers();
     }
 
     /// Main loop of worker thread `index` (1-based; 0 is the submitter).
@@ -203,8 +211,19 @@ impl Registry {
                 }
             }
             // Never unwinds: stolen jobs catch their own panics.
-            self.stealing.finish_and_help(index, self.spin, &self.stats);
-            self.latch.count_down(index);
+            match self
+                .stealing
+                .finish_and_help(index, self.spin, &self.stats, None)
+            {
+                Finish::Done => self.latch.count_down(index),
+                Finish::Last => {
+                    self.latch.count_down(index);
+                    // Touches only the registry, so it is fine if the
+                    // submitter has returned or started another round.
+                    self.stealing.wake_sleepers();
+                }
+                Finish::Released => {}
+            }
         }
     }
 
@@ -245,17 +264,31 @@ impl Session<'_> {
         registry.latch.reset(1..registry.participants());
         registry.active.store(active, Ordering::Relaxed);
         registry.stealing.reset_round(active);
+        if registry.deferred_wake.swap(false, Ordering::Relaxed) {
+            registry.stealing.wake_sleepers();
+        }
         registry.signal.advance();
 
         let own = {
             let _nested = NestedGuard::enter(registry);
             registry.stats.of(0).round();
+            let started = Instant::now();
             let own = panic::catch_unwind(AssertUnwindSafe(|| job(0)));
-            registry
-                .stealing
-                .finish_and_help(0, registry.spin, &registry.stats);
+            let finish =
+                registry
+                    .stealing
+                    .finish_and_help(0, registry.spin, &registry.stats, Some(started));
+            if finish == Finish::Last {
+                // Sleepers are released below and woken at the next round
+                // or on shutdown, off this call's critical path.
+                registry.deferred_wake.store(true, Ordering::Relaxed);
+            }
             own
         };
+        // Workers asleep until the end of the round need not be waited for.
+        registry
+            .stealing
+            .release_sleepers(|index| registry.latch.count_down(index));
 
         // Must wait even if our own share panicked: workers still borrow `job`.
         registry.latch.wait(registry.spin);

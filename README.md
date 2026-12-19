@@ -51,7 +51,7 @@ looma against rayon 1.12, both on their default global pool of 4 threads
 | `par_iter().find_any()`, 1M | 113 µs | 72.3 µs | **1.56x faster** |
 | nested loops, 256 rows x 4,096 | 202 µs | 103 µs | **1.97x faster** |
 | nested loops, 2 rows x 1,000,000 | 240 µs | 166 µs | **1.44x faster** |
-| `join` of two 1M sums | 503 µs | 466 µs | tie |
+| `join` of two 1M sums | 518 µs | 397 µs | **1.31x faster** |
 | map 1M `f32` in place | 752 µs | 706 µs | tie |
 | sum 10M `u64` | 857 µs | 941 µs | tie (memory-bound) |
 | skewed work, 20k items | 578 µs | 572 µs | tie |
@@ -67,7 +67,10 @@ CPU time per call, summed over all threads, and heap allocations:
 | batch of 64 tasks | 153 µs | 20.9 µs | 64 | 0 |
 
 The VM's speed drifts by 10–15% between runs, so treat differences under
-about 10% as noise. Tiny loops are still fastest sequentially (summing 1k
+about 10% as noise. The `join` row comes from a later run (see
+[BENCHMARKS.md](BENCHMARKS.md#end-of-round-wake-ups-unreleased)). The four
+ties are at the hardware limit: each is within noise of a static split
+with no scheduling cost at all, or of the sequential time divided by four. Tiny loops are still fastest sequentially (summing 1k
 integers takes about 85 ns on one core). Full tables, two-core results
 and notes are in [`BENCHMARKS.md`](BENCHMARKS.md). Reproduce with:
 
