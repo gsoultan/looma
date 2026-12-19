@@ -125,13 +125,16 @@ impl ThreadPool {
         }
         // No point waking more threads than there are pieces.
         let active = self.parallelism().min(len.div_ceil(min_len));
+        // Work done on this thread outside a round runs with the pool
+        // installed, so calls made inside `fold` use this pool, not the
+        // global one.
         if len <= min_len || active == 1 {
-            finish(fold(init(), range));
+            self.install(|| finish(fold(init(), range)));
             return;
         }
 
         let Some((session, range)) =
-            self.begin_or_work_here(range, min_len, active, init, fold, finish)
+            self.install(|| self.begin_or_work_here(range, min_len, active, init, fold, finish))
         else {
             return;
         };

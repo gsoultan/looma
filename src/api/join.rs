@@ -43,13 +43,16 @@ impl ThreadPool {
         let active = self.parallelism();
         if active == 1 {
             // Single-threaded pool or budget, or nested in another pool.
-            return (a(), b());
+            // Install the pool so calls made inside `a` and `b` use it,
+            // not the global one.
+            return self.install(|| (a(), b()));
         }
         let Some(session) = self.registry().try_begin(self) else {
             // Another thread is running a call on this pool, so every core
-            // is busy: run both here rather than wait. Calls made inside
-            // `a` and `b` still use the pool once it is free.
-            return (a(), b());
+            // is busy: run both here rather than wait. The pool is
+            // installed, so calls made inside `a` and `b` still use it
+            // once it is free.
+            return self.install(|| (a(), b()));
         };
         let job = JoinJob::new(a, b);
         session.run(active, &|_| job.run_unclaimed());
