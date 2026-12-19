@@ -9,8 +9,11 @@ mod builder;
 mod context;
 pub(crate) use context::with_current;
 pub use context::with_max_threads;
+pub(crate) use stealing::stolen_jobs_running;
 pub(crate) mod global;
 mod job;
+#[cfg(feature = "affinity")]
+mod numa;
 mod registry;
 mod stack_job;
 mod stealing;
@@ -143,7 +146,17 @@ impl ThreadPool {
                 sched::partition(slots, round).max(u32::try_from(min_len).unwrap_or(u32::MAX));
             session.run(active, &|me| {
                 let counters = self.registry.stats().of(me);
-                finish(sched::fold(slots, me, base, grain, counters, init(), fold));
+                let near = self.registry.node_peers(me);
+                finish(sched::fold(
+                    slots,
+                    me,
+                    near,
+                    base,
+                    grain,
+                    counters,
+                    init(),
+                    fold,
+                ));
             });
             base += round;
         }

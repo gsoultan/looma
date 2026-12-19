@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use super::registry::Registry;
 use super::{ThreadPool, global};
-use crate::sync::SpinPolicy;
+use crate::sync::{Groups, SpinPolicy};
 
 /// Default busy-wait budget before a thread yields, then parks: long enough
 /// that back-to-back parallel loops never pay for a syscall, short enough
@@ -211,8 +211,12 @@ impl ThreadPoolBuilder {
             .or_else(|| NonZeroUsize::new(self.cores.len()))
             .or_else(|| thread::available_parallelism().ok())
             .map_or(1, NonZeroUsize::get);
-        let registry = Arc::new(Registry::new(participants, self.spin));
         let cores = CoreIds::detect(self.pin_threads, &self.cores);
+        let registry = Arc::new(Registry::new(
+            participants,
+            self.spin,
+            cores.nodes(participants),
+        ));
 
         let mut pool = ThreadPool {
             registry,
@@ -303,9 +307,14 @@ impl Error for BuildError {
     }
 }
 
-/// CPUs to pin workers to; empty when pinning is off or unsupported.
+/// CPUs to pin workers to, in pinning order; empty when pinning is off or
+/// unsupported. With automatic pinning on a NUMA machine the CPUs are
+/// ordered node by node, so that consecutive participants share a node.
 #[cfg(feature = "affinity")]
-struct CoreIds(super::affinity::Cores);
+struct CoreIds {
+    cpus: Vec<usize>,
+    topology: super::numa::Topology,
+}
 #[cfg(not(feature = "affinity"))]
 struct CoreIds;
 
@@ -313,13 +322,20 @@ impl CoreIds {
     /// `chosen` wins over `pin_all`, which pins to every available core.
     #[cfg(feature = "affinity")]
     fn detect(pin_all: bool, chosen: &[usize]) -> Self {
-        Self(if !chosen.is_empty() {
+        let cores = if !chosen.is_empty() {
             super::affinity::Cores::from_list(chosen)
         } else if pin_all {
             super::affinity::Cores::detect()
         } else {
-            super::affinity::Cores::none()
-        })
+            return Self {
+                cpus: Vec::new(),
+                topology: super::numa::Topology::default(),
+            };
+        };
+        let mut cpus: Vec<usize> = cores.iter().collect();
+        let topology = super::numa::Topology::detect();
+        topology.order_by_node(&mut cpus);
+        Self { cpus, topology }
     }
 
     #[cfg(not(feature = "affinity"))]
@@ -329,13 +345,34 @@ impl CoreIds {
 
     #[cfg(feature = "affinity")]
     fn get(&self, index: usize) -> Option<usize> {
-        self.0.get(index)
+        (!self.cpus.is_empty()).then(|| self.cpus[index % self.cpus.len()])
     }
 
     #[cfg(not(feature = "affinity"))]
     #[allow(clippy::unused_self)]
     fn get(&self, _index: usize) -> Option<usize> {
         None
+    }
+
+    /// Which participants share a NUMA node. Participant `i` counts as
+    /// being on the node of the CPU worker `i` is pinned to (the caller,
+    /// participant 0, is not pinned and counts as being on the first one).
+    /// One group unless the pool is pinned on a machine with several nodes.
+    #[cfg(feature = "affinity")]
+    fn nodes(&self, participants: usize) -> Groups {
+        if self.cpus.is_empty() || self.topology.nodes() < 2 {
+            return Groups::single(participants);
+        }
+        let node: Vec<u32> = (0..participants)
+            .map(|index| self.topology.node_of(self.cpus[index % self.cpus.len()]))
+            .collect();
+        Groups::from_runs(&node, participants)
+    }
+
+    #[cfg(not(feature = "affinity"))]
+    #[allow(clippy::unused_self)]
+    fn nodes(&self, participants: usize) -> Groups {
+        Groups::single(participants)
     }
 
     #[cfg(feature = "affinity")]

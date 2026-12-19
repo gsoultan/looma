@@ -219,6 +219,24 @@ let pool = looma::ThreadPool::builder().pin_to_cores([4, 5, 6, 7]).build()?;
 pool.install(|| heavy_computation());
 ```
 
+### NUMA machines
+
+On Linux, a pinned pool (`pin_threads(true)` or `pin_to_cores`) reads the
+NUMA topology from `/sys/devices/system/node` when it is built, and:
+
+* pins workers node by node, so that consecutive workers share a node even
+  when the kernel numbers CPUs alternately across sockets. Each node then
+  gets a contiguous share of every loop, as its first block;
+* has a thread that runs out of work steal from threads on its own node
+  before trying other nodes, for both loop ranges and nested `join`s;
+* counts the end of each round per node, so that only one arrival per node
+  touches a cache line shared across nodes.
+
+Memory placement is left to the OS: data is local to the node that first
+wrote it, so initialize large inputs with a parallel loop on the same pool
+to spread them over the nodes the loop will read them from. Without
+pinning, or on one node, or off Linux, the pool behaves exactly as before.
+
 ### Nested parallelism
 
 Any of these calls can be made from inside another one. The inner call
@@ -290,6 +308,7 @@ atomics. Read them at any time with `pool.worker_stats(i)` and
 | Per-worker wake-ups | One epoch counter: a wake-up is one atomic increment, plus one `futex_wake` only if a worker actually went to sleep. |
 | Idle spinning | Bounded spin (`pause`), a few yields, then the thread parks on a futex. |
 | False sharing | All hot atomics are padded to 128 bytes. |
+| NUMA | Pinned workers are placed node by node; thieves try their own node first; round completion is counted per node. |
 
 ```
 src/
@@ -313,6 +332,7 @@ src/
 │   ├── mod.rs        ThreadPool, the split/fold dispatch core, nested splitting
 │   ├── builder.rs    ThreadPoolBuilder, BuildError
 │   ├── affinity.rs   core pinning OS calls (`affinity` feature)
+│   ├── numa.rs       NUMA topology from sysfs (`affinity` feature)
 │   ├── registry.rs   shared state, worker loop, submission sessions
 │   ├── job.rs        type-erased stack job reference
 │   ├── stack_job.rs  stealable stack job for nested calls
@@ -327,6 +347,7 @@ src/
     ├── cache_padded.rs
     ├── signal.rs     epoch broadcast (spin, then futex)
     ├── latch.rs      completion latch
+    ├── arrivals.rs   per-node arrival counting for the end of a round
     ├── merge_slot.rs allocation-free result combining
     ├── spin.rs       spin/yield policy
     └── futex.rs      OS wait-on-address calls (futex, WaitOnAddress, __ulock)
@@ -406,6 +427,12 @@ feature).
   items are dropped exactly once on every path.
 * `tests/features.rs`: deterministic reductions, budgets, stats and core
   selection, alone and combined.
+* `tests/numa.rs` (`affinity`, Linux): checks against the kernel's own
+  report that pinned workers fill one NUMA node before the next. It was
+  run in QEMU guests with two interleaved and four round-robin nodes; see
+  [BENCHMARKS.md](BENCHMARKS.md#scaling-and-numa).
+* `cargo run --release --example scaling`: speedup over one thread for
+  each workload, for looma and rayon, at 1, 2, 4, ... threads.
 * `cargo +nightly miri test --all-features --lib --test correctness --test
   panics --test nested_join --test nested_loops --test features --test
   par_iter --test properties --test scope`: checks the unsafe code (stack
