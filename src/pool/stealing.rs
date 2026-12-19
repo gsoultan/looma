@@ -158,6 +158,14 @@ impl Stealing {
     /// example, the two threads left idle by a `join`). A released worker
     /// touches nothing of the round after it wakes up.
     pub(crate) fn release_sleepers(&self, mut count_down: impl FnMut(usize)) {
+        // Dekker-style with a worker going to sleep: it stores `ASLEEP`,
+        // then (after a `SeqCst` fence in `wait_unless`) checks whether
+        // every participant has finished. Every participant has, so either
+        // that worker sees it and stays awake, or this pass sees `ASLEEP`
+        // and releases it. Without this fence the loads below could see an
+        // old `HELPING`, and when the submitter finished last (it does not
+        // wake sleepers itself) the worker would sleep forever.
+        fence(Ordering::SeqCst);
         for (index, presence) in self.presence.iter().enumerate().skip(1) {
             // Acquire: everything the worker did in the round happened
             // before it went to sleep.
