@@ -87,8 +87,15 @@ fn tasks_can_use_parallel_calls() {
 /// `tasks_can_use_parallel_calls` on a 14-core Linux VM.
 #[test]
 fn tasks_with_parallel_calls_never_wait_on_sleeping_helpers() {
+    // Miri is far too slow for the full count, and reports a deadlock by
+    // itself as long as no watchdog thread keeps the program alive.
+    let (pools, rounds): (&[usize], usize) = if cfg!(miri) {
+        (&[4], 2)
+    } else {
+        (&[3, 4, 8], 100)
+    };
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watchdog = {
+    let watchdog = (!cfg!(miri)).then(|| {
         let done = std::sync::Arc::clone(&done);
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
@@ -100,10 +107,10 @@ fn tasks_with_parallel_calls_never_wait_on_sleeping_helpers() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         })
-    };
-    for threads in [3, 4, 8] {
+    });
+    for &threads in pools {
         let pool = pool(threads);
-        for _ in 0..100 {
+        for _ in 0..rounds {
             let total = AtomicUsize::new(0);
             pool.scope(|s| {
                 for k in 1..=4 {
@@ -118,7 +125,9 @@ fn tasks_with_parallel_calls_never_wait_on_sleeping_helpers() {
         }
     }
     done.store(true, Ordering::Relaxed);
-    watchdog.join().unwrap();
+    if let Some(watchdog) = watchdog {
+        watchdog.join().unwrap();
+    }
 }
 
 #[test]
