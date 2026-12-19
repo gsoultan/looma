@@ -294,9 +294,9 @@ worker nodes: [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]
 
 These guests have the same memory speed on every node, so they show that
 the placement, stealing order and per-node counting are correct, not how
-much faster they are. That needs a real multi-socket machine: the scaling
-example with `LOOMA_SCALING_PIN=1` and `--features affinity`, on this
-branch and on main, is the comparison to run there.
+much faster they are. That needs a real multi-socket machine. On one,
+`scripts/numa-bench.sh` compares this code with a build that cannot see the
+nodes, with memory spread over the nodes and all on one, and writes a table.
 
 ## Reading the results
 
