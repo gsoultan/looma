@@ -38,9 +38,12 @@ impl ThreadPool {
     {
         let num_participants = self.parallelism();
         if num_participants == 1 {
-            f(BroadcastContext {
-                index: 0,
-                num_participants,
+            // Installed so calls made inside `f` use this pool.
+            self.install(|| {
+                f(BroadcastContext {
+                    index: 0,
+                    num_participants,
+                });
             });
             return;
         }
