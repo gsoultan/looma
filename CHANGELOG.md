@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `ThreadPool::join` (and `scope`, which uses it), `broadcast` and the loop
+  APIs such as `map_reduce` and `for_each` now install the pool when they
+  run their closures on the calling thread: on a one-thread pool, under a
+  budget of one, on a busy pool, or for a range too small to split. Free
+  functions such as `looma::join` called inside those closures used the
+  global pool instead.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added
