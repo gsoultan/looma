@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The end of a round no longer waits for the kernel to wake threads that
+  ran out of work early and fell asleep. Such a worker is now counted out
+  of the round by the submitting thread, and the futex wake-up of the
+  sleepers moved off the call's critical path. On a 4-core VM this took
+  about 90 µs off a flat `join` of two 1M-item sums (one of the benchmarks
+  that tied with rayon), where the two threads with nothing to do used to
+  be woken at the end of every call.
+- The submitting thread, once its own share is done, spins for up to a
+  quarter of the round's elapsed time (at most 1 ms) before it sleeps,
+  instead of 20 µs, since the other shares of an even round end soon
+  after its own.
+
 ### Fixed
 
 - `ThreadPool::join` (and `scope`, which uses it), `broadcast` and the loop

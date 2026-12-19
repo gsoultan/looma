@@ -19,7 +19,7 @@ from a single run, and differences under about 10% are noise.
 | map 1M `f32` in place | 2.43 ms | 752 µs | 706 µs | tie |
 | skewed work, 20k items |  | 578 µs | 572 µs | tie |
 | batch of 64 tasks |  | 78.7 µs (`scope`) | 27.2 µs (`run_all`) | **2.9x faster** |
-| `join` of two 1M sums |  | 503 µs | 466 µs | tie |
+| `join` of two 1M sums |  | 503 µs | 466 µs | tie (now **1.31x faster**, see below) |
 | recursive `join`, fib(30), cutoff 20 |  | 460 µs | 419 µs | tie |
 | recursive `join`, fib(30), cutoff 10 |  | 517 µs | 493 µs | tie |
 
@@ -31,6 +31,48 @@ calls each, alternating which library goes first. Medians over two such
 runs: rayon 1,088 and 937 µs, looma 1,045 and 879 µs (`fold_reduce`) or
 1,030 and 866 µs (`par_iter().sum()`), so looma is 4 to 8% ahead, with a
 10th-to-90th percentile spread of about 30% on this VM.
+
+### End-of-round wake-ups (unreleased)
+
+Five rows above tie with rayon. To see how much room each had, every one
+was also timed with a zero-overhead reference: a static split over three
+threads spinning on a counter plus the caller, which has no scheduling
+cost. Three of them (`sum 10M`, `map 1M`, skewed work) were within
+noise of that reference already, and so is recursive `join` against the
+sequential time divided by four (fib(30): 2.0 ms sequential, 0.51 ms
+looma). They are at the hardware limit of this VM, and no scheduler can
+win them by more than noise.
+
+The flat `join` was not: a trace of each side's start and end showed that
+both sums were done at about 400 µs, but the call returned at about
+515 µs. A `join` from outside the pool gives two of the four threads
+nothing to do; after 20 µs of spinning they slept, and the end of every
+call waited for the kernel to wake them just to count them out. Now the
+submitting thread counts sleeping workers out of the round itself, the
+last thread to finish wakes the sleepers only after it has counted down,
+and the submitter, once its own share is done, spins for up to a quarter
+of the round's elapsed time (at most 1 ms) before it sleeps.
+
+Criterion medians, three runs of each build alternating on the same VM
+(`cargo bench --bench vs_rayon -- --warm-up-time 1 --measurement-time 3`),
+median of the three:
+
+| Benchmark | rayon | looma before | looma after | after vs rayon |
+|---|---:|---:|---:|---:|
+| `join` of two 1M sums | 518 µs | 482 µs | 397 µs | **1.31x faster** |
+| recursive `join`, fib(30), cutoff 20 | 516 µs | 525 µs | 496 µs | tie |
+| recursive `join`, fib(30), cutoff 10 | 578 µs | 570 µs | 563 µs | tie |
+| sum 10M `u64` | 1.00 ms | 941 µs | 932 µs | tie (memory-bound) |
+| map 1M `f32` in place | 792 µs | 741 µs | 758 µs | tie |
+| skewed work, 20k items | 633 µs | 645 µs | 594 µs | tie |
+| sum 1k `u64` | 39.7 µs | 4.73 µs | 4.84 µs | **8.2x faster** |
+| batch of 64 tasks | 120 µs | 28.2 µs | 30.3 µs | **4.0x faster** |
+
+Differences under about 10% are this VM's noise; the small calls did not
+change measurably (a second, focused run had sum 1k at 5.65 µs before and
+4.41 µs after). `map 1M` is slow sequentially (2.7 ms) because without
+`-C target-cpu` the `mul_add` is a call into libm; with FMA enabled it
+becomes memory-bound like `sum 10M`.
 
 ### Parallel iterators
 
@@ -314,6 +356,8 @@ nodes, with memory spread over the nodes and all on one, and writes a table.
 * **Nested loops** are 1.4 to 2x faster than rayon here: the outer loop
   uses range stealing, and inner loops split lazily, only when another
   thread has actually taken the previous offer.
+* **Flat `join`** from outside the pool is 1.3x faster than rayon since
+  the end of a call stopped waiting for idle threads to wake up.
 * **Recursive `join`** is on par with rayon. Nested joins use bounded
   per-thread Chase-Lev deques of stack jobs with randomized victim
   selection, and stay allocation-free.
