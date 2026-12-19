@@ -12,6 +12,7 @@
 //! * [`MergeSlot`] combines per-thread results without `std::sync::Mutex`,
 //!   which allocates on some platforms.
 
+mod arrivals;
 mod cache_padded;
 mod futex;
 mod latch;
@@ -19,6 +20,7 @@ mod merge_slot;
 mod signal;
 mod spin;
 
+pub(crate) use arrivals::{Arrivals, Groups};
 pub(crate) use cache_padded::CachePadded;
 pub(crate) use latch::CountLatch;
 pub(crate) use merge_slot::MergeSlot;

@@ -174,6 +174,130 @@ The 4 MB `map 1M` fits in the M5 Pro's caches, so it measures dispatch
 rather than memory, which is where looma's lead is largest. A flat `join`
 of two large sums is the one case where rayon is ahead on this machine.
 
+## Scaling and NUMA
+
+**Machine:** Apple M5 Pro (5 performance and 10 efficiency cores, 24 GB),
+running a Linux VM through Apple's `container` tool with 14 CPUs. One NUMA
+node. **Toolchain:** Rust 1.100.1, release profile. rayon 1.12.
+
+`cargo run --release --example scaling -- 1 2 4 8 12 14`, three runs of
+the main branch and three of this change, alternating; each cell is the
+median of the three. The Mac had a load average of 8 to 9 from other work
+during these runs, so differences under about 15%, and most results at 12
+and 14 threads, are noise. "speedup" is this change against itself at one
+thread. The cores are not all alike: ten of the fourteen are efficiency
+cores, so a perfect result is below 14x.
+
+### empty round (broadcast)
+
+| threads | looma (main) | looma (this branch) | speedup | rayon | speedup |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 0 ns | 0 ns | – | 4.7 µs | 1.00x |
+| 2 | 292 ns | 292 ns | – | 20.5 µs | 0.23x |
+| 4 | 458 ns | 458 ns | – | 30.9 µs | 0.15x |
+| 8 | 1.1 µs | 1.1 µs | – | 105.4 µs | 0.04x |
+| 12 | 1.4 µs | 1.3 µs | – | 210.5 µs | 0.02x |
+| 14 | 1.6 µs | 1.5 µs | – | 286.1 µs | 0.02x |
+
+### spin work, 100k items
+
+| threads | looma (main) | looma (this branch) | speedup | rayon | speedup |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 7.21 ms | 5.38 ms | 1.00x | 5.51 ms | 1.00x |
+| 2 | 2.75 ms | 2.65 ms | 2.03x | 2.70 ms | 2.04x |
+| 4 | 1.39 ms | 1.38 ms | 3.90x | 1.38 ms | 4.01x |
+| 8 | 840.1 µs | 852.0 µs | 6.31x | 899.3 µs | 6.13x |
+| 12 | 613.0 µs | 640.8 µs | 8.40x | 796.2 µs | 6.92x |
+| 14 | 662.0 µs | 551.4 µs | 9.76x | 770.2 µs | 7.15x |
+
+### skewed work, 20k items
+
+| threads | looma (main) | looma (this branch) | speedup | rayon | speedup |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 54.45 ms | 34.96 ms | 1.00x | 35.27 ms | 1.00x |
+| 2 | 17.82 ms | 17.85 ms | 1.96x | 17.60 ms | 2.00x |
+| 4 | 9.46 ms | 9.47 ms | 3.69x | 9.20 ms | 3.83x |
+| 8 | 4.80 ms | 4.82 ms | 7.25x | 4.75 ms | 7.42x |
+| 12 | 3.48 ms | 3.36 ms | 10.40x | 3.96 ms | 8.89x |
+| 14 | 3.46 ms | 2.95 ms | 11.85x | 3.42 ms | 10.33x |
+
+### sum 10M u64 (memory-bound)
+
+| threads | looma (main) | looma (this branch) | speedup | rayon | speedup |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1.25 ms | 976.0 µs | 1.00x | 1.15 ms | 1.00x |
+| 2 | 639.9 µs | 521.7 µs | 1.87x | 622.8 µs | 1.85x |
+| 4 | 417.2 µs | 369.2 µs | 2.64x | 555.5 µs | 2.07x |
+| 8 | 317.2 µs | 303.7 µs | 3.21x | 1.05 ms | 1.10x |
+| 12 | 1.41 ms | 304.9 µs | 3.20x | 5.26 ms | 0.22x |
+| 14 | 1.46 ms | 447.5 µs | 2.18x | 5.59 ms | 0.21x |
+
+### fib(32) join, cutoff 18
+
+| threads | looma (main) | looma (this branch) | speedup | rayon | speedup |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 6.46 ms | 3.37 ms | 1.00x | 5.33 ms | 1.00x |
+| 2 | 3.20 ms | 1.70 ms | 1.98x | 2.31 ms | 2.30x |
+| 4 | 1.32 ms | 859.0 µs | 3.92x | 930.4 µs | 5.73x |
+| 8 | 442.6 µs | 442.1 µs | 7.62x | 572.4 µs | 9.32x |
+| 12 | 300.1 µs | 298.3 µs | 11.30x | 853.6 µs | 6.25x |
+| 14 | 398.2 µs | 258.8 µs | 13.02x | 1.27 ms | 4.20x |
+
+### fib(32) join, cutoff 10
+
+| threads | looma (main) | looma (this branch) | speedup | rayon | speedup |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 3.23 ms | 3.22 ms | 1.00x | 3.41 ms | 1.00x |
+| 2 | 1.68 ms | 1.67 ms | 1.93x | 1.74 ms | 1.97x |
+| 4 | 853.2 µs | 848.8 µs | 3.79x | 896.5 µs | 3.80x |
+| 8 | 447.2 µs | 451.4 µs | 7.13x | 572.6 µs | 5.96x |
+| 12 | 304.4 µs | 307.0 µs | 10.49x | 1.14 ms | 2.98x |
+| 14 | 267.5 µs | 267.5 µs | 12.04x | 1.82 ms | 1.87x |
+
+What this shows:
+
+* **Compute-bound work scales.** At 14 threads looma reaches 9.8x on even
+  work, 11.9x on skewed work and 12 to 13x on recursive `join`.
+* **No lock is in the way.** The only locks are taken once per call (to
+  serialize submitters) and on a panic. The cost that does grow with the
+  thread count is the end of a round, where every thread counts down once:
+  an empty round takes 0.3 µs with 2 threads and 1.5 µs with 14 (rayon's
+  `broadcast`: 20 µs and 290 µs).
+* **Memory-bound loops stop at memory bandwidth**, about 3.2x from 8
+  threads on.
+* **No change on one node.** This change makes no measurable difference on
+  a single-node machine; the NUMA work only takes effect on pinned pools
+  on several nodes.
+
+Splitting the end-of-round counter into groups of about `sqrt(n)` threads
+was tried for this machine and rejected: it added about 80 ns per round at
+2 threads and saved nothing at 14. The counters are split only per NUMA
+node, where each arrival would otherwise move a cache line between
+sockets.
+
+### What was and was not tested for NUMA
+
+A Mac is one NUMA node, and Apple's VMs neither show several nodes nor
+allow nested virtualization. The NUMA code was therefore checked in QEMU
+(software emulation, inside a Linux container) on two made-up topologies:
+8 CPUs in 2 nodes numbered alternately (`0-1,4-5` and `2-3,6-7`), and 12
+CPUs in 4 nodes numbered round-robin (`0,4,8`, `1,5,9`, ...). In both, the
+kernel reported the nodes, the whole test suite passed, 100 runs of the
+scope tests passed, and `tests/numa.rs` confirmed that pinned workers fill
+one node before the next:
+
+```
+node0: cpus 0,4,8   node1: cpus 1,5,9   node2: cpus 2,6,10   node3: cpus 3,7,11
+worker CPUs:  [4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]
+worker nodes: [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]
+```
+
+These guests have the same memory speed on every node, so they show that
+the placement, stealing order and per-node counting are correct, not how
+much faster they are. That needs a real multi-socket machine: the scaling
+example with `LOOMA_SCALING_PIN=1` and `--features affinity`, on this
+branch and on main, is the comparison to run there.
+
 ## Reading the results
 
 * **Small and medium loops** are where looma wins big: dispatch is one

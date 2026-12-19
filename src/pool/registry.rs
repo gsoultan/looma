@@ -13,7 +13,7 @@ use super::job::JobRef;
 use super::stealing::Stealing;
 use crate::sched::StealRange;
 use crate::stats::{IdleTimer, Stats};
-use crate::sync::{CachePadded, CountLatch, EpochSignal, SpinPolicy};
+use crate::sync::{CachePadded, CountLatch, EpochSignal, Groups, SpinPolicy};
 
 type PanicPayload = Box<dyn Any + Send + 'static>;
 
@@ -45,6 +45,9 @@ pub(crate) struct Registry {
     slots: Box<[CachePadded<StealRange>]>,
     /// Work stealing for nested parallel calls.
     stealing: Stealing,
+    /// Participants that share a NUMA node, as consecutive indices (one
+    /// group when the topology is unknown). Thieves look here first.
+    nodes: Groups,
     stats: Stats,
     spin: SpinPolicy,
 }
@@ -60,15 +63,20 @@ unsafe impl Sync for Registry {}
 unsafe impl Send for Registry {}
 
 impl Registry {
-    pub(crate) fn new(participants: usize, spin: SpinPolicy) -> Self {
+    /// `nodes` groups the participants that share a NUMA node (use
+    /// [`Groups::single`] when unknown).
+    pub(crate) fn new(participants: usize, spin: SpinPolicy, nodes: Groups) -> Self {
         assert!(participants > 0, "a pool needs at least one participant");
         assert!(
             u32::try_from(participants).is_ok(),
             "too many threads for one pool"
         );
+        assert_eq!(nodes.participants(), participants);
         Self {
             signal: EpochSignal::default(),
-            latch: CountLatch::default(),
+            // Arrivals are counted per NUMA node, so that only the last
+            // arrival on each node touches a line shared across nodes.
+            latch: CountLatch::new(nodes.clone()),
             job: UnsafeCell::new(None),
             active: AtomicUsize::new(participants),
             terminate: AtomicBool::new(false),
@@ -78,7 +86,8 @@ impl Registry {
             slots: (0..participants)
                 .map(|_| CachePadded::new(StealRange::default()))
                 .collect(),
-            stealing: Stealing::new(participants),
+            stealing: Stealing::new(nodes.clone()),
+            nodes,
             stats: Stats::new(participants),
             spin,
         }
@@ -145,6 +154,11 @@ impl Registry {
         &self.stealing
     }
 
+    /// The participants on the same NUMA node as `index`.
+    pub(crate) fn node_peers(&self, index: usize) -> core::ops::Range<usize> {
+        self.nodes.peers(index)
+    }
+
     pub(crate) fn spin(&self) -> SpinPolicy {
         self.spin
     }
@@ -174,7 +188,7 @@ impl Registry {
             let active = self.active.load(Ordering::Relaxed);
             if index >= active {
                 // Outside this call's thread budget: sit the round out.
-                self.latch.count_down();
+                self.latch.count_down(index);
                 continue;
             }
             self.stats.of(index).round();
@@ -190,7 +204,7 @@ impl Registry {
             }
             // Never unwinds: stolen jobs catch their own panics.
             self.stealing.finish_and_help(index, self.spin, &self.stats);
-            self.latch.count_down();
+            self.latch.count_down(index);
         }
     }
 
@@ -225,13 +239,10 @@ impl Session<'_> {
     pub(crate) fn run<F: Fn(usize) + Sync>(&self, active: usize, job: &F) {
         let registry = self.registry;
         debug_assert!((1..=registry.participants()).contains(&active));
-        let workers = u32::try_from(registry.participants() - 1)
-            .expect("participant count is checked in Registry::new");
-
         // SAFETY: we hold the submit lock, and the previous round ended with
         // `latch.wait()`, so no worker is reading `job` (see `Registry::job`).
         unsafe { *registry.job.get() = Some(JobRef::new(job)) };
-        registry.latch.reset(workers);
+        registry.latch.reset(1..registry.participants());
         registry.active.store(active, Ordering::Relaxed);
         registry.stealing.reset_round(active);
         registry.signal.advance();

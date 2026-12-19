@@ -117,15 +117,13 @@ impl<'scope> Scope<'scope> {
 
     /// Runs queued tasks until every task has finished. Called by the
     /// scope's own thread and by each helper; a thread with nothing to run
-    /// spins briefly, then sleeps until a task is queued or the last one
-    /// finishes.
+    /// spins briefly, then, if `may_sleep`, sleeps until a task is queued
+    /// or the last one finishes. Without `may_sleep` it leaves as soon as
+    /// the queue is empty.
     ///
-    /// A helper that this thread picked up while a scope task further down
-    /// its stack waits for stolen work must not sleep: that task cannot
-    /// finish until the helper returns, so waiting for every task would
-    /// deadlock. Such a helper leaves as soon as the queue is empty.
-    fn work(&self, is_helper: bool) {
-        let may_sleep = !is_helper || TASKS_RUNNING_HERE.get() == 0;
+    /// A helper must not sleep while a task of this scope cannot finish
+    /// until the helper returns: see [`help_in_lanes`].
+    fn work(&self, may_sleep: bool) {
         loop {
             while let Some(task) = self.pop() {
                 self.run(task);
@@ -153,15 +151,45 @@ impl<'scope> Scope<'scope> {
     }
 }
 
+/// Identifies the calling thread, for telling whether a lane was stolen.
+fn thread_token() -> usize {
+    TASKS_RUNNING_HERE.with(|count| core::ptr::from_ref(count) as usize)
+}
+
 /// Starts `lanes` helpers through nested `join`s, which idle threads steal.
-fn help_in_lanes(pool: &ThreadPool, scope: &Scope<'_>, lanes: usize) {
+///
+/// A helper sleeps until the scope finishes, so it must not sleep while
+/// anything waits for it to return, or that wait never ends:
+///
+/// * the thread running it may have a scope task, or a stolen job whose
+///   owner waits for it, further down its stack (a thread waiting in a
+///   nested `join` runs whatever it steals on top of what it waits in);
+/// * the thread that started its lane may have had the same, and waits in
+///   the lane's `join` for this half.
+///
+/// So each lane checks its own thread (`owner` is the token of the thread
+/// that started it, so a lane can tell whether it was stolen; the stolen
+/// lane itself is not something to wait on) and hands the result down in
+/// `may_sleep`, which is `true` at the top.
+fn help_in_lanes(
+    pool: &ThreadPool,
+    scope: &Scope<'_>,
+    lanes: usize,
+    may_sleep: bool,
+    owner: usize,
+) {
+    let here = thread_token();
+    let this_lane_stolen = usize::from(here != owner);
+    let waited_on_below =
+        (TASKS_RUNNING_HERE.get() + pool::stolen_jobs_running()).saturating_sub(this_lane_stolen);
+    let may_sleep = may_sleep && waited_on_below == 0;
     if lanes <= 1 {
-        scope.work(true);
+        scope.work(may_sleep);
     } else {
         let half = lanes / 2;
         pool.join(
-            || help_in_lanes(pool, scope, half),
-            || help_in_lanes(pool, scope, lanes - half),
+            || help_in_lanes(pool, scope, half, may_sleep, here),
+            || help_in_lanes(pool, scope, lanes - half, may_sleep, here),
         );
     }
 }
@@ -205,16 +233,18 @@ impl ThreadPool {
             _marker: PhantomData,
         };
         let helpers = self.parallelism().saturating_sub(1);
+        let caller = thread_token();
         let (result, ()) = self.join(
             || {
                 let result = panic::catch_unwind(AssertUnwindSafe(|| op(&scope)));
                 scope.finish_one();
-                scope.work(false);
+                // The scope's own thread: nothing waits for it to return.
+                scope.work(true);
                 result
             },
             || {
                 if helpers > 0 {
-                    help_in_lanes(self, &scope, helpers);
+                    help_in_lanes(self, &scope, helpers, true, caller);
                 }
             },
         );
