@@ -3,13 +3,17 @@
 
 use core::cell::UnsafeCell;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+
+use crate::sync::atomic::{AtomicBool, Ordering};
 
 /// The type-erased head of a [`StackJob`]; deques store pointers to it.
 #[repr(C)]
 pub(crate) struct JobHeader {
     execute: unsafe fn(*const JobHeader),
+    /// The guest's party the job belongs to (see
+    /// [`Guests`](super::guests::Guests)); unused for a round's jobs.
+    party: usize,
 }
 
 impl JobHeader {
@@ -22,6 +26,17 @@ impl JobHeader {
     pub(crate) unsafe fn execute(this: *const Self) {
         // SAFETY: `this` is valid per the caller's contract.
         unsafe { ((*this).execute)(this) }
+    }
+
+    /// The party given to [`StackJob::new`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`execute`](Self::execute), and before it: the job may be gone
+    /// once it has run.
+    pub(crate) unsafe fn party(this: *const Self) -> usize {
+        // SAFETY: `this` is valid per the caller's contract.
+        unsafe { (*this).party }
     }
 }
 
@@ -42,10 +57,11 @@ where
     F: FnOnce() -> R + Send,
     R: Send,
 {
-    pub(crate) fn new(func: F) -> Self {
+    pub(crate) fn new(func: F, party: usize) -> Self {
         Self {
             header: JobHeader {
                 execute: Self::execute_erased,
+                party,
             },
             func: UnsafeCell::new(Some(func)),
             result: UnsafeCell::new(None),

@@ -20,6 +20,9 @@ pub(crate) struct Participant {
     /// registry outlives the worker thread, and a submitter is only marked
     /// while its call borrows the pool.
     registry: NonNull<Registry>,
+    /// The participant's index in the round, or, in a guest's call,
+    /// `num_threads()` plus the thread's lane (see
+    /// [`Registry::join`](super::registry::Registry::join)).
     pub(crate) index: usize,
 }
 
@@ -51,9 +54,10 @@ pub(crate) fn with_current<R>(f: impl FnOnce(&ThreadPool) -> R) -> R {
     }
     if let Some(participant) = CURRENT.get() {
         // SAFETY: user code only runs on a marked thread while that thread
-        // takes part in a round (see `Participant::registry`), so the
-        // registry is alive, a round is running, and `f` returns before
-        // that round can end because this thread is one of its participants.
+        // takes part in a round or a guest's call (see
+        // `Participant::registry`), so the registry is alive, and `f`
+        // returns before that call can, because the call waits for this
+        // thread.
         return f(unsafe { participant.registry.as_ref().owner() });
     }
     f(global::get())
@@ -143,7 +147,8 @@ pub(crate) fn mark_worker_thread(registry: &Registry, index: usize) {
     }));
 }
 
-/// Marks the current thread as participant 0 of `registry` until dropped.
+/// Marks the current thread as participant `index` of `registry` until
+/// dropped.
 #[must_use = "the marker is cleared when the guard is dropped"]
 pub(crate) struct NestedGuard {
     previous: Option<Participant>,
@@ -151,11 +156,11 @@ pub(crate) struct NestedGuard {
 }
 
 impl NestedGuard {
-    pub(crate) fn enter(registry: &Registry) -> Self {
+    pub(crate) fn enter(registry: &Registry, index: usize) -> Self {
         Self {
             previous: CURRENT.replace(Some(Participant {
                 registry: NonNull::from(registry),
-                index: 0,
+                index,
             })),
             // Inside the round, the round's own pool is the current one.
             installed: INSTALLED.take(),

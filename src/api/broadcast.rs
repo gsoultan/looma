@@ -47,12 +47,14 @@ impl ThreadPool {
             });
             return;
         }
-        self.registry().begin(self).run(num_participants, &|index| {
-            f(BroadcastContext {
-                index,
-                num_participants,
+        self.registry()
+            .begin(self)
+            .run_on_all(num_participants, &|index| {
+                f(BroadcastContext {
+                    index,
+                    num_participants,
+                });
             });
-        });
     }
 }
 

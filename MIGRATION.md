@@ -56,11 +56,9 @@ them before `filter` or `filter_map`, not after.
   type must be `Send`.
 * **`skip(n)` drops the first `n` items when it is called**, not when the
   chain runs, because their pieces are handed out up front.
-* **One round at a time per pool.** A call from another thread while the
-  pool is busy works through its own range on its own thread and moves
-  the rest onto the pool once it is free, instead of interleaving with the
-  running call. Calls made from inside a parallel closure run in parallel
-  through work stealing.
+* **The first caller has priority.** A call from another thread while the
+  pool is busy runs on that thread, and pool threads join it only when they
+  run out of work in the first call. rayon mixes the work of all callers.
 * **The iterator traits are sealed.** You can use every adapter and
   consumer, but not implement `ParallelIterator` for your own type.
   Expose your data as a slice or an index range instead.
