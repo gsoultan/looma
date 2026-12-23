@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
 ### Changed
 
 - The end of a round no longer waits for the kernel to wake threads that
@@ -22,12 +24,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `ThreadPool::join` (and `scope`, which uses it), `broadcast` and the loop
-  APIs such as `map_reduce` and `for_each` now install the pool when they
-  run their closures on the calling thread: on a one-thread pool, under a
-  budget of one, on a busy pool, or for a range too small to split. Free
-  functions such as `looma::join` called inside those closures used the
-  global pool instead.
+- A pinned pool (`affinity` feature) with fewer threads than CPUs could
+  leave whole NUMA nodes idle on Linux: since 0.3.0, a pool with one thread
+  per physical core on a two-socket machine with SMT put both hardware
+  threads of every core of the first socket to work and nothing on the
+  second. The CPUs are now picked first, and then ordered by node.
+- `pin_threads(true)` on Linux with fewer threads than CPUs now uses
+  separate physical cores before the second hardware thread of any core,
+  however the kernel numbers them.
+
+### Internal
+
+- loom models of whole rounds, run through the pool's real round and worker
+  code, for the new end-of-round hand-off to sleeping workers. CI also runs
+  `tests/sleep_release.rs` under Miri.
 
 ## [0.3.0] - 2026-12-18
 
@@ -88,6 +98,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `ThreadPool::join` (and `scope`, which uses it), `broadcast` and the loop
+  APIs such as `map_reduce` and `for_each` now install the pool when they
+  run their closures on the calling thread: on a one-thread pool, under a
+  budget of one, on a busy pool, or for a range too small to split. Free
+  functions such as `looma::join` called inside those closures used the
+  global pool instead.
 - `current_num_threads` was documented as reporting the global pool; it
   reports the current pool, and now says so.
 - A flaky `CancelToken` doctest.
@@ -173,7 +189,8 @@ First release.
 - No heap allocation per parallel call, checked by a counting-allocator
   test; unsafe code checked with Miri, lock-free structures with loom.
 
-[Unreleased]: https://github.com/gsoultan/looma/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/gsoultan/looma/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/gsoultan/looma/releases/tag/v0.3.1
 [0.3.0]: https://github.com/gsoultan/looma/releases/tag/v0.3.0
 [0.2.0]: https://github.com/gsoultan/looma/releases/tag/v0.2.0
 [0.1.0]: https://github.com/gsoultan/looma/releases/tag/v0.1.0

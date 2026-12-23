@@ -50,10 +50,10 @@ pub(crate) mod atomic {
 
     #[cfg(all(test, loom))]
     pub(crate) use loom::sync::atomic::{
-        AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering, fence,
+        AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
     };
     #[cfg(not(all(test, loom)))]
     pub(crate) use std::sync::atomic::{
-        AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering, fence,
+        AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
     };
 }

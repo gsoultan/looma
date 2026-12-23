@@ -68,7 +68,7 @@ CPU time per call, summed over all threads, and heap allocations:
 
 The VM's speed drifts by 10–15% between runs, so treat differences under
 about 10% as noise. The `join` row comes from a later run (see
-[BENCHMARKS.md](BENCHMARKS.md#end-of-round-wake-ups-unreleased)). The four
+[BENCHMARKS.md](BENCHMARKS.md#end-of-round-wake-ups-031)). The four
 ties are at the hardware limit: each is within noise of a static split
 with no scheduling cost at all, or of the sequential time divided by four. Tiny loops are still fastest sequentially (summing 1k
 integers takes about 85 ns on one core). Full tables, two-core results
@@ -227,6 +227,8 @@ pool.install(|| heavy_computation());
 On Linux, a pinned pool (`pin_threads(true)` or `pin_to_cores`) reads the
 NUMA topology from `/sys/devices/system/node` when it is built, and:
 
+* with fewer threads than CPUs, `pin_threads(true)` takes separate physical
+  cores before the second hardware thread of any core;
 * pins workers node by node, so that consecutive workers share a node even
   when the kernel numbers CPUs alternately across sockets. Each node then
   gets a contiguous share of every loop, as its first block;
@@ -431,21 +433,25 @@ feature).
 * `tests/features.rs`: deterministic reductions, budgets, stats and core
   selection, alone and combined.
 * `tests/numa.rs` (`affinity`, Linux): checks against the kernel's own
-  report that pinned workers fill one NUMA node before the next. It was
-  run in QEMU guests with two interleaved and four round-robin nodes; see
-  [BENCHMARKS.md](BENCHMARKS.md#scaling-and-numa).
+  report that pinned workers fill one NUMA node before the next, and that
+  a pool with a thread per physical core gives each worker its own. The
+  first check was run in QEMU guests with two interleaved and four
+  round-robin nodes; see [BENCHMARKS.md](BENCHMARKS.md#scaling-and-numa).
 * `cargo run --release --example scaling`: speedup over one thread for
   each workload, for looma and rayon, at 1, 2, 4, ... threads.
-* `cargo +nightly miri test --all-features --lib --test correctness --test
-  panics --test nested_join --test nested_loops --test features --test
-  par_iter --test properties --test scope`: checks the unsafe code (stack
-  jobs, stolen jobs, disjoint sub-slices, `UnsafeCell` protocols). CI also
-  runs the library's tests under Miri on Windows, where Miri checks the
-  real `WaitOnAddress` calls; on Linux and macOS Miri cannot run the raw
-  OS calls, so there the portable fallback is checked instead.
+* `cargo +nightly miri test --all-features --lib --test correctness
+  --test panics --test nested_join --test nested_loops --test features
+  --test par_iter --test properties --test scope --test sleep_release`:
+  checks the unsafe code (stack jobs, stolen jobs, disjoint sub-slices,
+  `UnsafeCell` protocols). CI also runs the library's tests under Miri
+  on Windows, where Miri checks the real `WaitOnAddress` calls; on Linux
+  and macOS Miri cannot run the raw OS calls, so there the portable
+  fallback is checked instead.
 * `RUSTFLAGS="--cfg loom" cargo test --release --lib loom`: exhaustively
   model-checks the lock-free steal range, the job deque, the sleep and
-  wake-up handshake of the epoch signal, and the completion latch.
+  wake-up handshake of the epoch signal, and the completion latch, and
+  checks whole rounds with two and three threads, with a bounded number of
+  preemptions, for workers that fall asleep before the round ends.
 * `cargo clippy --all-targets --all-features` with `clippy::pedantic` and
   `undocumented_unsafe_blocks` enabled in `Cargo.toml`.
 

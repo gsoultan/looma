@@ -4,7 +4,6 @@
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Instant;
 
@@ -14,6 +13,7 @@ use super::job::JobRef;
 use super::stealing::{Finish, Stealing};
 use crate::sched::StealRange;
 use crate::stats::{IdleTimer, Stats};
+use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use crate::sync::{CachePadded, CountLatch, EpochSignal, Groups, SpinPolicy};
 
 type PanicPayload = Box<dyn Any + Send + 'static>;
@@ -309,4 +309,82 @@ impl Session<'_> {
 /// because panics are caught before they can leave it half-updated.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Interleaving checks of whole rounds with loom, through the
+/// same `Session::run` and `worker_main` as the real pool, for the hand-off
+/// at the end of a round: workers that fall asleep are counted out by the
+/// submitter ([`Stealing::release_sleepers`]) and may be woken only by the
+/// next round or by shutdown. A lost wake-up shows up as a deadlock.
+/// `RUSTFLAGS="--cfg loom" cargo test --release --lib loom`.
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use std::sync::Arc;
+
+    use loom::sync::atomic::{AtomicUsize, Ordering};
+    use loom::thread;
+
+    use super::{Registry, ThreadPool};
+    use crate::sync::{Groups, SpinPolicy};
+
+    /// Threads go straight to sleep whenever they have nothing to do.
+    const NO_SPIN: SpinPolicy = SpinPolicy {
+        spin: std::time::Duration::ZERO,
+        yields: 0,
+    };
+
+    /// Runs one round per entry of `rounds`, with that many of the
+    /// `threads` participants, then shuts the pool down. Every participant
+    /// must run in every round it belongs to. `preemptions` bounds how often
+    /// loom may interrupt a thread that could go on, which keeps each model
+    /// to seconds.
+    fn check_rounds(threads: usize, rounds: &'static [usize], preemptions: usize) {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(preemptions);
+        model.check(move || {
+            let registry = Arc::new(Registry::new(threads, NO_SPIN, Groups::single(threads)));
+            let pool = ThreadPool {
+                registry: Arc::clone(&registry),
+                workers: Vec::new(),
+            };
+            let workers: Vec<_> = (1..threads)
+                .map(|index| {
+                    let registry = Arc::clone(&registry);
+                    thread::spawn(move || registry.worker_main(index))
+                })
+                .collect();
+            for &active in rounds {
+                let ran = AtomicUsize::new(0);
+                pool.registry().begin(&pool).run(active, &|_| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                });
+                assert_eq!(ran.load(Ordering::Relaxed), active);
+            }
+            // Asks the workers to exit.
+            drop(pool);
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn a_released_worker_joins_the_next_round() {
+        check_rounds(2, &[2, 2], 4);
+    }
+
+    #[test]
+    fn a_released_worker_sees_shutdown() {
+        check_rounds(2, &[2], 5);
+    }
+
+    #[test]
+    fn a_released_worker_sits_out_a_smaller_round() {
+        check_rounds(2, &[2, 1, 2], 3);
+    }
+
+    #[test]
+    fn either_of_two_workers_may_be_released() {
+        check_rounds(3, &[3, 3], 1);
+    }
 }

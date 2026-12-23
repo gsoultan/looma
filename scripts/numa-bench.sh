@@ -4,7 +4,7 @@
 #   scripts/numa-bench.sh [output file]
 #
 # Builds looma twice from this checkout: as it is ("numa"), and with the
-# topology hidden ("flat"), which pins workers in plain CPU order, steals in
+# topology hidden ("flat"), which pins workers one per physical core but not node by node, steals in
 # plain ring order and counts rounds in one place, as before NUMA support.
 # Runs them alternately, plus once per repeat without pinning ("unpinned").
 #

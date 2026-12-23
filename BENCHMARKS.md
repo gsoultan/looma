@@ -32,7 +32,7 @@ runs: rayon 1,088 and 937 µs, looma 1,045 and 879 µs (`fold_reduce`) or
 1,030 and 866 µs (`par_iter().sum()`), so looma is 4 to 8% ahead, with a
 10th-to-90th percentile spread of about 30% on this VM.
 
-### End-of-round wake-ups (unreleased)
+### End-of-round wake-ups (0.3.1)
 
 Five rows above tie with rayon. To see how much room each had, every one
 was also timed with a zero-overhead reference: a static split over three
