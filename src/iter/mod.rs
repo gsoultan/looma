@@ -33,9 +33,17 @@
 //! [`filter`](ParallelIterator::filter),
 //! [`filter_map`](ParallelIterator::filter_map),
 //! [`copied`](ParallelIterator::copied), [`cloned`](ParallelIterator::cloned),
+//! [`flat_map`](ParallelIterator::flat_map),
+//! [`chain`](ParallelIterator::chain), [`fold`](ParallelIterator::fold),
+//! [`map_init`](ParallelIterator::map_init),
 //! [`with_cancel`](ParallelIterator::with_cancel),
-//! [`enumerate`](IndexedParallelIterator::enumerate) and
-//! [`zip`](IndexedParallelIterator::zip). See `MIGRATION.md` in the
+//! [`enumerate`](IndexedParallelIterator::enumerate),
+//! [`zip`](IndexedParallelIterator::zip),
+//! [`rev`](IndexedParallelIterator::rev),
+//! [`take`](IndexedParallelIterator::take),
+//! [`skip`](IndexedParallelIterator::skip) and
+//! [`step_by`](IndexedParallelIterator::step_by). Any sequential iterator
+//! can be a source too, through [`par_bridge`](ParallelBridge::par_bridge). See `MIGRATION.md` in the
 //! repository for what is not supported and how to rewrite it.
 //!
 //! ## Which pool runs it
@@ -45,6 +53,7 @@
 //! one, otherwise the global pool.
 
 mod adapters;
+mod bridge;
 mod collect;
 mod sort;
 mod sources;
@@ -54,9 +63,10 @@ use core::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub use adapters::{
-    Cloned, Copied, Enumerate, Filter, FilterMap, Fold, Map, MapInit, MinLen, Skip, StepBy, Take,
-    WithCancel, Zip,
+    Chain, Cloned, Copied, Enumerate, Filter, FilterMap, FlatMap, FlatMapIter, Fold, Map, MapInit,
+    MinLen, Rev, Skip, StepBy, Take, WithCancel, Zip,
 };
+pub use bridge::{IterBridge, ParallelBridge};
 pub use collect::{FromParallelIterator, ParallelExtend};
 pub use sources::{
     Chunks, ChunksMut, IntoIter, IntoParallelRefIterator, IntoParallelRefMutIterator, Iter,
@@ -154,6 +164,14 @@ pub trait ParallelIterator: Sized + Sync {
     /// Sources that hand out `&mut` or owned items rely on this.
     #[doc(hidden)]
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = Self::Item>;
+
+    /// All items as one sequential iterator that owns its source, for
+    /// iterators that are walked inside another one's piece.
+    ///
+    /// Counts as requesting every base index, so by the contract of
+    /// [`piece`](Self::piece) nothing was requested before.
+    #[doc(hidden)]
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = Self::Item>;
 
     /// Calls `f` on every item.
     ///
@@ -283,6 +301,74 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(Self::Item) -> Option<R> + Sync,
     {
         FilterMap::new(self, f)
+    }
+
+    /// Transforms every item into a parallel iterator with `f`, and yields
+    /// the items of all of those, in order.
+    ///
+    /// Only the outer iterator is split between threads: the items that
+    /// come from one outer item are processed on one thread, one after the
+    /// other. With few outer items that expand to very many, make the
+    /// parallel call inside the closure instead, for example
+    /// `outer.map(|x| inner(x).sum::<u64>()).sum()`.
+    ///
+    /// For closures that return an array, an `Option` or any other
+    /// sequential iterator, use [`flat_map_iter`](Self::flat_map_iter).
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let triangle: Vec<u32> = (0..5u32).into_par_iter().flat_map(|row| 0..row).collect();
+    /// assert_eq!(triangle, [0, 0, 1, 0, 1, 2, 0, 1, 2, 3]);
+    /// ```
+    fn flat_map<F, R>(self, f: F) -> FlatMap<Self, F>
+    where
+        F: Fn(Self::Item) -> R + Sync,
+        R: IntoParallelIterator,
+    {
+        FlatMap::new(self, f)
+    }
+
+    /// Like [`flat_map`](Self::flat_map), for closures that return a
+    /// sequential iterator or collection.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let letters: String = ["loo", "ma"].par_iter().flat_map_iter(|word| word.chars()).collect();
+    /// assert_eq!(letters, "looma");
+    /// ```
+    fn flat_map_iter<F, R>(self, f: F) -> FlatMapIter<Self, F>
+    where
+        F: Fn(Self::Item) -> R + Sync,
+        R: IntoIterator,
+    {
+        FlatMapIter::new(self, f)
+    }
+
+    /// Yields the items of this iterator, then those of `other`.
+    ///
+    /// The result is indexed if both sides are. To set a minimum piece
+    /// size, call [`with_min_len`](IndexedParallelIterator::with_min_len)
+    /// after `chain`: of two different minimums, the smaller one applies.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let (head, tail) = (vec![1, 2, 3], vec![4, 5]);
+    /// let all: Vec<i32> = head.par_iter().chain(&tail).copied().collect();
+    /// assert_eq!(all, [1, 2, 3, 4, 5]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// The consumer panics if the sides have more than `usize::MAX` items
+    /// together.
+    fn chain<C>(self, other: C) -> Chain<Self, C::Iter>
+    where
+        C: IntoParallelIterator<Item = Self::Item>,
+    {
+        Chain::new(self, other.into_par_iter())
     }
 
     /// Copies the items of an iterator over references.
@@ -504,7 +590,7 @@ pub trait ParallelIterator: Sized + Sync {
     ///
     /// This is the one family of consumers that allocates: the destination
     /// has to live on the heap. Collecting an iterator without `filter`,
-    /// `filter_map` or `with_cancel` into a `Vec` makes exactly one
+    /// `filter_map`, `flat_map`, `with_cancel` or `par_bridge` into a `Vec` makes exactly one
     /// allocation; with them, each thread also buffers the items it keeps.
     /// To reuse a buffer, see
     /// [`collect_into_vec`](IndexedParallelIterator::collect_into_vec).
@@ -796,12 +882,33 @@ pub trait ParallelIterator: Sized + Sync {
 /// A [`ParallelIterator`] that yields exactly one item per position, so
 /// items have indices and two iterators can be walked in lockstep.
 ///
-/// Sources and the adapters `map`, `copied`, `cloned`, `enumerate` and
-/// `zip` are indexed; `filter`, `filter_map` and `with_cancel` are not.
+/// Slices, vectors, chunks and ranges are indexed, and stay so through every
+/// adapter except `filter`, `filter_map`, `flat_map`, `fold` and
+/// `with_cancel`. Iterators from [`par_bridge`](ParallelBridge::par_bridge)
+/// are not.
 pub trait IndexedParallelIterator: ParallelIterator {
     /// Shortens the iterator to its first `len` items, dropping the rest.
     #[doc(hidden)]
     fn truncate(&mut self, _: Internal, len: usize);
+
+    /// Drops the first `n` items, or all of them if there are fewer. Base
+    /// index 0 is the first item left afterwards.
+    #[doc(hidden)]
+    fn advance(&mut self, _: Internal, n: usize);
+
+    /// Like [`piece`](ParallelIterator::piece), from the last item to the
+    /// first.
+    ///
+    /// # Safety
+    ///
+    /// The same as for [`piece`](ParallelIterator::piece): an index may be
+    /// requested once, from either method.
+    #[doc(hidden)]
+    unsafe fn piece_rev(
+        &self,
+        _: Internal,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = Self::Item>;
 
     /// Number of items.
     #[must_use]
@@ -888,6 +995,21 @@ pub trait IndexedParallelIterator: ParallelIterator {
     /// Panics if `step` is 0.
     fn step_by(self, step: usize) -> StepBy<Self> {
         StepBy::new(self, step)
+    }
+
+    /// Yields the items in reverse order.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let countdown: Vec<u32> = (1..4u32).into_par_iter().rev().collect();
+    /// assert_eq!(countdown, [3, 2, 1]);
+    /// // The last match: the first one from the back.
+    /// let last = [5, 8, 1, 8, 3].par_iter().enumerate().rev().find_first(|(_, x)| **x == 8);
+    /// assert_eq!(last, Some((3, &8)));
+    /// ```
+    fn rev(self) -> Rev<Self> {
+        Rev::new(self)
     }
 
     /// Walks two indexed iterators in lockstep, stopping at the shorter.

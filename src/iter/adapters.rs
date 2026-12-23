@@ -8,9 +8,8 @@
 //! one ordinary loop per piece.
 
 use core::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{IndexedParallelIterator, Internal, ParallelIterator};
+use super::{IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
 use crate::CancelToken;
 
 /// Items yielded between two checks of the token by [`WithCancel`].
@@ -50,6 +49,10 @@ where
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }.map(&self.f)
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = R> {
+        self.base.into_seq(Internal).map(self.f)
+    }
 }
 
 impl<I, F, R> IndexedParallelIterator for Map<I, F>
@@ -59,6 +62,15 @@ where
 {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.base.truncate(Internal, len);
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.base.advance(Internal, n);
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece_rev(Internal, range) }.map(&self.f)
     }
 }
 
@@ -99,6 +111,12 @@ where
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }.map(move |item| (self.f)(&mut state, item))
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = R> {
+        let Self { base, init, f } = self;
+        let mut state = init();
+        base.into_seq(Internal).map(move |item| f(&mut state, item))
+    }
 }
 
 impl<I, Init, S, F, R> IndexedParallelIterator for MapInit<I, Init, F>
@@ -109,6 +127,16 @@ where
 {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.base.truncate(Internal, len);
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.base.advance(Internal, n);
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
+        let mut state = (self.init)();
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece_rev(Internal, range) }.map(move |item| (self.f)(&mut state, item))
     }
 }
 
@@ -148,6 +176,11 @@ where
         let items = unsafe { self.base.piece(Internal, range) };
         core::iter::once(items.fold((self.identity)(), &self.op))
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = T> {
+        let items = self.base.into_seq(Internal);
+        core::iter::once(items.fold((self.identity)(), self.op))
+    }
 }
 
 /// See [`ParallelIterator::filter`].
@@ -182,6 +215,10 @@ where
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }.filter(&self.predicate)
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = I::Item> {
+        self.base.into_seq(Internal).filter(self.predicate)
     }
 }
 
@@ -218,6 +255,10 @@ where
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }.filter_map(&self.f)
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = R> {
+        self.base.into_seq(Internal).filter_map(self.f)
+    }
 }
 
 /// See [`ParallelIterator::copied`].
@@ -253,6 +294,10 @@ where
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }.copied()
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = T> {
+        self.base.into_seq(Internal).copied()
+    }
 }
 
 impl<'a, I, T> IndexedParallelIterator for Copied<I>
@@ -262,6 +307,15 @@ where
 {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.base.truncate(Internal, len);
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.base.advance(Internal, n);
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece_rev(Internal, range) }.copied()
     }
 }
 
@@ -298,6 +352,10 @@ where
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }.cloned()
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = T> {
+        self.base.into_seq(Internal).cloned()
+    }
 }
 
 impl<'a, I, T> IndexedParallelIterator for Cloned<I>
@@ -308,6 +366,15 @@ where
     fn truncate(&mut self, _: Internal, len: usize) {
         self.base.truncate(Internal, len);
     }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.base.advance(Internal, n);
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece_rev(Internal, range) }.cloned()
+    }
 }
 
 /// See [`IndexedParallelIterator::enumerate`].
@@ -315,11 +382,18 @@ where
 #[must_use = "parallel iterators do nothing until a consumer is called"]
 pub struct Enumerate<I> {
     base: I,
+    /// Index of the first item: not 0 once items were cut off the front.
+    first: usize,
 }
 
 impl<I> Enumerate<I> {
     pub(super) fn new(base: I) -> Self {
-        Self { base }
+        Self { base, first: 0 }
+    }
+
+    /// The indices of the items at `range`.
+    fn indices(&self, range: &Range<usize>) -> Range<usize> {
+        self.first + range.start..self.first + range.end
     }
 }
 
@@ -343,15 +417,34 @@ impl<I: IndexedParallelIterator> ParallelIterator for Enumerate<I> {
         // An indexed iterator yields one item per base index, in order, so
         // the base indices are the item indices.
         // SAFETY: forwarded from our caller.
-        range
-            .clone()
+        self.indices(&range)
             .zip(unsafe { self.base.piece(Internal, range) })
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = (usize, I::Item)> {
+        (self.first..).zip(self.base.into_seq(Internal))
     }
 }
 
 impl<I: IndexedParallelIterator> IndexedParallelIterator for Enumerate<I> {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.base.truncate(Internal, len);
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.first += n.min(self.base.base_len(Internal));
+        self.base.advance(Internal, n);
+    }
+
+    unsafe fn piece_rev(
+        &self,
+        _: Internal,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (usize, I::Item)> {
+        // SAFETY: forwarded from our caller.
+        self.indices(&range)
+            .rev()
+            .zip(unsafe { self.base.piece_rev(Internal, range) })
     }
 }
 
@@ -399,12 +492,35 @@ impl<A: IndexedParallelIterator, B: IndexedParallelIterator> ParallelIterator fo
                 .zip(self.b.piece(Internal, range))
         }
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = (A::Item, B::Item)> {
+        self.a.into_seq(Internal).zip(self.b.into_seq(Internal))
+    }
 }
 
 impl<A: IndexedParallelIterator, B: IndexedParallelIterator> IndexedParallelIterator for Zip<A, B> {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.a.truncate(Internal, len);
         self.b.truncate(Internal, len);
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.a.advance(Internal, n);
+        self.b.advance(Internal, n);
+    }
+
+    unsafe fn piece_rev(
+        &self,
+        _: Internal,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (A::Item, B::Item)> {
+        // SAFETY: as in `piece`. Both sides walk the same positions
+        // backwards, so the pairs stay together.
+        unsafe {
+            self.a
+                .piece_rev(Internal, range.clone())
+                .zip(self.b.piece_rev(Internal, range))
+        }
     }
 }
 
@@ -441,11 +557,24 @@ impl<I: IndexedParallelIterator> ParallelIterator for MinLen<I> {
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = I::Item> {
+        self.base.into_seq(Internal)
+    }
 }
 
 impl<I: IndexedParallelIterator> IndexedParallelIterator for MinLen<I> {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.base.truncate(Internal, len);
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.base.advance(Internal, n);
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece_rev(Internal, range) }
     }
 }
 
@@ -479,59 +608,38 @@ impl<I: IndexedParallelIterator> ParallelIterator for Take<I> {
         // SAFETY: forwarded from our caller.
         unsafe { self.base.piece(Internal, range) }
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = I::Item> {
+        self.base.into_seq(Internal)
+    }
 }
 
 impl<I: IndexedParallelIterator> IndexedParallelIterator for Take<I> {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.base.truncate(Internal, len);
     }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.base.advance(Internal, n);
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece_rev(Internal, range) }
+    }
 }
 
 /// See [`IndexedParallelIterator::skip`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[must_use = "parallel iterators do nothing until a consumer is called"]
-pub struct Skip<I: IndexedParallelIterator> {
+pub struct Skip<I> {
     base: I,
-    offset: usize,
-    /// Whether any piece was requested; if not, `drop` takes out the
-    /// remaining items so that owned ones are dropped.
-    driven: AtomicBool,
-}
-
-impl<I: IndexedParallelIterator + Clone> Clone for Skip<I> {
-    fn clone(&self) -> Self {
-        Self {
-            base: self.base.clone(),
-            offset: self.offset,
-            driven: AtomicBool::new(self.driven.load(Ordering::Relaxed)),
-        }
-    }
-}
-
-impl<I: IndexedParallelIterator> Drop for Skip<I> {
-    fn drop(&mut self) {
-        if !*self.driven.get_mut() {
-            let len = self.base.base_len(Internal);
-            // SAFETY: no piece past the skipped prefix was requested.
-            drop(unsafe { self.base.piece(Internal, self.offset..len) });
-        }
-    }
 }
 
 impl<I: IndexedParallelIterator> Skip<I> {
-    pub(super) fn new(base: I, skip: usize) -> Self {
-        let skip = skip.min(base.base_len(Internal));
-        // Take the skipped items out now and drop them, so that owned
-        // items are dropped exactly once. No later piece asks for these
-        // base indices again.
-        // SAFETY: `0..skip` is within the base, and nothing requested any
-        // base index yet (`base` was just moved in by value).
-        drop(unsafe { base.piece(Internal, 0..skip) });
-        Self {
-            base,
-            offset: skip,
-            driven: AtomicBool::new(false),
-        }
+    pub(super) fn new(mut base: I, skip: usize) -> Self {
+        base.advance(Internal, skip);
+        Self { base }
     }
 }
 
@@ -540,7 +648,7 @@ impl<I: IndexedParallelIterator> ParallelIterator for Skip<I> {
     const EXACT: bool = I::EXACT;
 
     fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal) - self.offset
+        self.base.base_len(Internal)
     }
 
     fn min_len(&self, _: Internal) -> usize {
@@ -548,21 +656,27 @@ impl<I: IndexedParallelIterator> ParallelIterator for Skip<I> {
     }
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
-        // Relaxed: only read by `drop`, which has exclusive access.
-        self.driven.store(true, Ordering::Relaxed);
-        // SAFETY: shifted past the skipped prefix, which was requested
-        // once in `new`; otherwise forwarded from our caller.
-        unsafe {
-            self.base
-                .piece(Internal, range.start + self.offset..range.end + self.offset)
-        }
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(Internal, range) }
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = I::Item> {
+        self.base.into_seq(Internal)
     }
 }
 
 impl<I: IndexedParallelIterator> IndexedParallelIterator for Skip<I> {
     fn truncate(&mut self, _: Internal, len: usize) {
-        self.base
-            .truncate(Internal, len.saturating_add(self.offset));
+        self.base.truncate(Internal, len);
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.base.advance(Internal, n);
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece_rev(Internal, range) }
     }
 }
 
@@ -581,6 +695,15 @@ impl<I> StepBy<I> {
     }
 }
 
+impl<I: ParallelIterator> StepBy<I> {
+    /// The base items that the items at `range` step over.
+    fn base_range(&self, range: &Range<usize>) -> Range<usize> {
+        let len = self.base.base_len(Internal);
+        let bound = |index: usize| index.saturating_mul(self.step).min(len);
+        bound(range.start)..bound(range.end)
+    }
+}
+
 impl<I: IndexedParallelIterator> ParallelIterator for StepBy<I> {
     type Item = I::Item;
     const EXACT: bool = I::EXACT;
@@ -594,13 +717,14 @@ impl<I: IndexedParallelIterator> ParallelIterator for StepBy<I> {
     }
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
-        let len = self.base.base_len(Internal);
-        let start = range.start.saturating_mul(self.step).min(len);
-        let end = range.end.saturating_mul(self.step).min(len);
         // SAFETY: disjoint output ranges map to disjoint base ranges, all
         // within the base; forwarded from our caller otherwise. The items
         // between steps are yielded by the base and dropped by `step_by`.
-        unsafe { self.base.piece(Internal, start..end) }.step_by(self.step)
+        unsafe { self.base.piece(Internal, self.base_range(&range)) }.step_by(self.step)
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = I::Item> {
+        self.base.into_seq(Internal).step_by(self.step)
     }
 }
 
@@ -615,6 +739,319 @@ impl<I: IndexedParallelIterator> IndexedParallelIterator for StepBy<I> {
             };
             self.base.truncate(Internal, base_len);
         }
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.base.advance(Internal, n.saturating_mul(self.step));
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        let base = self.base_range(&range);
+        // Walk back from the last item stepped on. The base items after it
+        // are not yielded, but have to be taken out and dropped.
+        let end = if range.is_empty() {
+            base.start
+        } else {
+            (range.end - 1) * self.step + 1
+        };
+        // SAFETY: as in `piece`; `base` is cut into two disjoint parts.
+        unsafe {
+            drop(self.base.piece(Internal, end..base.end));
+            self.base.piece_rev(Internal, base.start..end)
+        }
+        .step_by(self.step)
+    }
+}
+
+/// See [`IndexedParallelIterator::rev`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct Rev<I> {
+    base: I,
+}
+
+impl<I: IndexedParallelIterator> Rev<I> {
+    pub(super) fn new(base: I) -> Self {
+        Self { base }
+    }
+
+    /// The base range that holds the items at `range`, mirrored.
+    fn mirrored(&self, range: &Range<usize>) -> Range<usize> {
+        let len = self.base.base_len(Internal);
+        len - range.end..len - range.start
+    }
+}
+
+impl<I: IndexedParallelIterator> ParallelIterator for Rev<I> {
+    type Item = I::Item;
+    const EXACT: bool = I::EXACT;
+
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
+    }
+
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
+    }
+
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        // SAFETY: mirroring keeps ranges in bounds and disjoint; otherwise
+        // forwarded from our caller.
+        unsafe { self.base.piece_rev(Internal, self.mirrored(&range)) }
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = I::Item> {
+        FromBack {
+            left: self.base.base_len(Internal),
+            base: self.base,
+        }
+    }
+}
+
+impl<I: IndexedParallelIterator> IndexedParallelIterator for Rev<I> {
+    fn truncate(&mut self, _: Internal, len: usize) {
+        let surplus = self.base.base_len(Internal).saturating_sub(len);
+        self.base.advance(Internal, surplus);
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        let kept = self.base.base_len(Internal).saturating_sub(n);
+        self.base.truncate(Internal, kept);
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        // SAFETY: as in `piece`.
+        unsafe { self.base.piece(Internal, self.mirrored(&range)) }
+    }
+}
+
+/// Walks an indexed iterator it owns from the back. The items before
+/// `left` were not requested yet.
+struct FromBack<I: IndexedParallelIterator> {
+    base: I,
+    left: usize,
+}
+
+impl<I: IndexedParallelIterator> Iterator for FromBack<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        self.left = self.left.checked_sub(1)?;
+        // SAFETY: in bounds, and requested once because `left` only goes
+        // down and was lowered first.
+        unsafe { self.base.piece(Internal, self.left..self.left + 1) }.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+
+    fn fold<B, F: FnMut(B, I::Item) -> B>(mut self, init: B, f: F) -> B {
+        let rest = 0..core::mem::take(&mut self.left);
+        // SAFETY: as in `next`; `left` is 0 now, so nothing in `rest` is
+        // requested again.
+        unsafe { self.base.piece_rev(Internal, rest) }.fold(init, f)
+    }
+}
+
+impl<I: IndexedParallelIterator> Drop for FromBack<I> {
+    fn drop(&mut self) {
+        // Takes out what was not reached, so that owned items are dropped.
+        // SAFETY: as in `next`.
+        drop(unsafe { self.base.piece(Internal, 0..self.left) });
+    }
+}
+
+/// See [`ParallelIterator::chain`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct Chain<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<A: ParallelIterator, B: ParallelIterator<Item = A::Item>> Chain<A, B> {
+    pub(super) fn new(a: A, b: B) -> Self {
+        Self { a, b }
+    }
+
+    /// Cuts `range` at the seam into a range of `a` and one of `b`.
+    fn split(&self, range: &Range<usize>) -> (Range<usize>, Range<usize>) {
+        let seam = self.a.base_len(Internal);
+        (
+            range.start.min(seam)..range.end.min(seam),
+            range.start.saturating_sub(seam)..range.end.saturating_sub(seam),
+        )
+    }
+}
+
+impl<A: ParallelIterator, B: ParallelIterator<Item = A::Item>> ParallelIterator for Chain<A, B> {
+    type Item = A::Item;
+    const EXACT: bool = A::EXACT && B::EXACT;
+
+    fn base_len(&self, _: Internal) -> usize {
+        self.a
+            .base_len(Internal)
+            .checked_add(self.b.base_len(Internal))
+            .expect("chain is too long for a parallel iterator")
+    }
+
+    fn min_len(&self, _: Internal) -> usize {
+        // The smaller one, so that neither side is held back by a minimum
+        // that was meant for the other.
+        self.a.min_len(Internal).min(self.b.min_len(Internal))
+    }
+
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = A::Item> {
+        let (a, b) = self.split(&range);
+        // SAFETY: disjoint ranges are cut into disjoint ranges within each
+        // side; otherwise forwarded from our caller.
+        let a = Side((!a.is_empty()).then(|| unsafe { self.a.piece(Internal, a) }));
+        // SAFETY: as above.
+        let b = Side((!b.is_empty()).then(|| unsafe { self.b.piece(Internal, b) }));
+        a.chain(b)
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = A::Item> {
+        self.a.into_seq(Internal).chain(self.b.into_seq(Internal))
+    }
+}
+
+impl<A, B> IndexedParallelIterator for Chain<A, B>
+where
+    A: IndexedParallelIterator,
+    B: IndexedParallelIterator<Item = A::Item>,
+{
+    fn truncate(&mut self, _: Internal, len: usize) {
+        let rest = len.saturating_sub(self.a.base_len(Internal));
+        self.a.truncate(Internal, len);
+        self.b.truncate(Internal, rest);
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        let rest = n.saturating_sub(self.a.base_len(Internal));
+        self.a.advance(Internal, n);
+        self.b.advance(Internal, rest);
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = A::Item> {
+        let (a, b) = self.split(&range);
+        // SAFETY: as in `piece`.
+        let a = Side((!a.is_empty()).then(|| unsafe { self.a.piece_rev(Internal, a) }));
+        // SAFETY: as in `piece`.
+        let b = Side((!b.is_empty()).then(|| unsafe { self.b.piece_rev(Internal, b) }));
+        b.chain(a)
+    }
+}
+
+/// The part of a piece that lies on one side of a [`Chain`], if any. Most
+/// pieces lie on one side only, and the other is then never asked for a
+/// piece: that would run `map_init`'s `init`, for example.
+///
+/// Unlike `Option::into_iter().flatten()`, this knows its length.
+struct Side<I>(Option<I>);
+
+impl<I: Iterator> Iterator for Side<I> {
+    type Item = I::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<I::Item> {
+        self.0.as_mut()?.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.as_ref().map_or((0, Some(0)), I::size_hint)
+    }
+
+    #[inline]
+    fn fold<B, F: FnMut(B, I::Item) -> B>(self, init: B, f: F) -> B {
+        match self.0 {
+            Some(items) => items.fold(init, f),
+            None => init,
+        }
+    }
+}
+
+/// See [`ParallelIterator::flat_map`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct FlatMap<I, F> {
+    base: I,
+    f: F,
+}
+
+impl<I, F> FlatMap<I, F> {
+    pub(super) fn new(base: I, f: F) -> Self {
+        Self { base, f }
+    }
+}
+
+impl<I, F, R> ParallelIterator for FlatMap<I, F>
+where
+    I: ParallelIterator,
+    F: Fn(I::Item) -> R + Sync,
+    R: IntoParallelIterator,
+{
+    type Item = R::Item;
+
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
+    }
+
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
+    }
+
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R::Item> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(Internal, range) }
+            .flat_map(|item| (self.f)(item).into_par_iter().into_seq(Internal))
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = R::Item> {
+        let Self { base, f } = self;
+        base.into_seq(Internal)
+            .flat_map(move |item| f(item).into_par_iter().into_seq(Internal))
+    }
+}
+
+/// See [`ParallelIterator::flat_map_iter`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct FlatMapIter<I, F> {
+    base: I,
+    f: F,
+}
+
+impl<I, F> FlatMapIter<I, F> {
+    pub(super) fn new(base: I, f: F) -> Self {
+        Self { base, f }
+    }
+}
+
+impl<I, F, R> ParallelIterator for FlatMapIter<I, F>
+where
+    I: ParallelIterator,
+    F: Fn(I::Item) -> R + Sync,
+    R: IntoIterator,
+{
+    type Item = R::Item;
+
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
+    }
+
+    fn min_len(&self, _: Internal) -> usize {
+        self.base.min_len(Internal)
+    }
+
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R::Item> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(Internal, range) }.flat_map(&self.f)
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = R::Item> {
+        self.base.into_seq(Internal).flat_map(self.f)
     }
 }
 
@@ -647,6 +1084,14 @@ impl<I: ParallelIterator> ParallelIterator for WithCancel<'_, I> {
         UntilCancelled {
             // SAFETY: forwarded from our caller.
             inner: unsafe { self.base.piece(Internal, range) },
+            token: self.token,
+            until_check: 0,
+        }
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = I::Item> {
+        UntilCancelled {
+            inner: self.base.into_seq(Internal),
             token: self.token,
             until_check: 0,
         }
