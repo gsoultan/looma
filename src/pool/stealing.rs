@@ -11,7 +11,6 @@
 //! after the pool is built.
 
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 
 use core::ops::Range;
 use std::time::{Duration, Instant};
@@ -19,16 +18,22 @@ use std::time::{Duration, Instant};
 use super::stack_job::{JobHeader, StackJob};
 use crate::sched::{JobDeque, Steal};
 use crate::stats::{IdleTimer, Stats};
+use crate::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 use crate::sync::{Arrivals, CachePadded, EpochSignal, Groups, SpinPolicy};
 
 /// Deque capacity per participant. Each pending entry is one level of
 /// `join` nesting on that thread, so this is far more than real recursion
 /// depths need; a full deque only makes a `join` run sequentially.
-const DEQUE_CAPACITY: usize = 1024;
+const DEQUE_CAPACITY: usize = if cfg!(all(test, loom)) { 2 } else { 1024 };
 
 /// Upper bound on the extra spinning of a submitter waiting for the end of
-/// a round; see [`Stealing::finish_and_help`].
-const MAX_SUBMITTER_SPIN: Duration = Duration::from_millis(1);
+/// a round; see [`Stealing::finish_and_help`]. None under loom, which cannot
+/// replay executions that depend on the clock.
+const MAX_SUBMITTER_SPIN: Duration = if cfg!(all(test, loom)) {
+    Duration::ZERO
+} else {
+    Duration::from_millis(1)
+};
 
 /// [`Stealing::presence`] states of a worker taking part in a round.
 /// Helping: awake, and counted down by the worker itself.
@@ -59,6 +64,10 @@ fn clip(range: Range<usize>, count: usize) -> Range<usize> {
 
 /// A per-thread xorshift generator, seeded from the thread's stack address.
 fn next_random() -> usize {
+    if cfg!(all(test, loom)) {
+        // loom replays executions, so they must not depend on addresses.
+        return 0;
+    }
     RNG.with(|state| {
         let mut x = state.get();
         if x == 0 {
