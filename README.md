@@ -430,6 +430,9 @@ feature).
 * `tests/par_iter.rs`: parallel iterators against their sequential
   equivalents, early exit, cancellation, pool selection, and that owned
   items are dropped exactly once on every path.
+* `tests/sort.rs`: both sorts on random, ordered, repetitive and lopsided
+  inputs, items of many sizes, and comparisons that panic or contradict
+  themselves.
 * `tests/features.rs`: deterministic reductions, budgets, stats and core
   selection, alone and combined.
 * `tests/numa.rs` (`affinity`, Linux): checks against the kernel's own
