@@ -4,10 +4,12 @@
 //! NUMA placement of pinned workers, checked against what the kernel
 //! reports. On a machine with one node this only checks that pinning and
 //! the pool still work; run it on a multi-node Linux machine (or a VM with
-//! several NUMA nodes) to check the placement itself.
+//! several NUMA nodes) to check the placement itself. The check that a pool
+//! uses separate physical cores needs a machine with SMT.
 
 #![cfg(all(feature = "affinity", target_os = "linux"))]
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 /// The NUMA node of `cpu` per sysfs, or `None` if not reported.
@@ -75,4 +77,58 @@ fn pinned_workers_fill_one_node_before_the_next() {
     let sum = pool.map_reduce(0..1_000_000, || 0u64, |i| i as u64, |a, b| a + b);
     assert_eq!(sum, 499_999_500_000);
     assert_eq!(fib(&pool, 22), 17_711);
+}
+
+/// CPUs this process may run on.
+fn allowed_cpus() -> Vec<usize> {
+    // SAFETY: all-zero is a valid `cpu_set_t`, the size matches, and
+    // `CPU_ISSET` is called with ids below `CPU_SETSIZE`.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        assert_eq!(
+            libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut set),
+            0
+        );
+        (0..usize::try_from(libc::CPU_SETSIZE).unwrap())
+            .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
+            .collect()
+    }
+}
+
+/// The hardware threads sharing `cpu`'s physical core, as the kernel
+/// writes them, which identifies the core.
+fn core_of(cpu: usize) -> Option<String> {
+    std::fs::read_to_string(format!(
+        "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+    ))
+    .ok()
+}
+
+#[test]
+fn a_thread_per_physical_core_gets_a_core_each() {
+    let Some(cores) = allowed_cpus()
+        .into_iter()
+        .map(core_of)
+        .collect::<Option<HashSet<_>>>()
+    else {
+        eprintln!("the kernel does not report physical cores; nothing to check");
+        return;
+    };
+    let threads = cores.len();
+    let pool = looma::ThreadPool::builder()
+        .num_threads(threads)
+        .pin_threads(true)
+        .build()
+        .unwrap();
+    let placed = Mutex::new(Vec::new());
+    pool.broadcast(|ctx| {
+        // The calling thread, index 0, is not pinned.
+        if ctx.index() > 0 {
+            placed.lock().unwrap().push(current_cpu());
+        }
+    });
+    let placed = placed.into_inner().unwrap();
+    eprintln!("{threads} physical cores, worker CPUs: {placed:?}");
+    let used: HashSet<_> = placed.iter().map(|&cpu| core_of(cpu)).collect();
+    assert_eq!(used.len(), threads - 1, "workers share a core: {placed:?}");
 }
