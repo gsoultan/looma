@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT
 
 use core::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::pool::{self, ThreadPool};
 
 impl ThreadPool {
     /// Runs `a` and `b` in parallel and returns both results.
     ///
-    /// The calling thread usually runs `a` while a worker runs `b`.
+    /// The calling thread runs `a` while a worker, if one is free, runs `b`.
     ///
     /// Called from inside a closure running on this pool, `b` is pushed onto
     /// the current thread's work-stealing deque while it runs `a`; idle
@@ -35,10 +35,7 @@ impl ThreadPool {
         RB: Send,
     {
         if let Some(me) = self.current_participant() {
-            let registry = self.registry();
-            return registry
-                .stealing()
-                .join(me, registry.spin(), registry.stats(), a, b);
+            return self.registry().join(me, a, b);
         }
         let active = self.parallelism();
         if active == 1 {
@@ -48,32 +45,40 @@ impl ThreadPool {
             return self.install(|| (a(), b()));
         }
         let Some(session) = self.registry().try_begin(self) else {
-            // Another thread is running a call on this pool, so every core
-            // is busy: run both here rather than wait. The pool is
-            // installed, so calls made inside `a` and `b` still use it
-            // once it is free.
-            return self.install(|| (a(), b()));
+            // Another thread is running a call on this pool. Rather than
+            // wait for it, run `a` here and offer `b` to workers that the
+            // other call leaves idle.
+            return match self.registry().guest(self, active) {
+                Some(guest) => guest.run(|me| self.registry().join(me, a, b)),
+                // More callers than the pool has room for. The pool is
+                // installed, so calls made inside `a` and `b` still use it.
+                None => self.install(|| (a(), b())),
+            };
         };
         let job = JoinJob::new(a, b);
-        session.run(active, &|_| job.run_unclaimed());
+        session.run(active, &|me| job.run_share(me));
         job.into_results()
     }
 }
 
 /// Two one-shot tasks and their result slots, living on the caller's stack.
+///
+/// The caller always runs `a` itself, so that when both closures run, every
+/// thread left over is a worker, which may help another caller. Whoever
+/// comes first runs `b`.
 struct JoinJob<A, B, RA, RB> {
-    next: AtomicUsize,
+    b_claimed: AtomicBool,
     a: UnsafeCell<Option<A>>,
     b: UnsafeCell<Option<B>>,
     result_a: UnsafeCell<Option<RA>>,
     result_b: UnsafeCell<Option<RB>>,
 }
 
-// SAFETY: each task index is claimed by exactly one thread through the
-// `next` counter; that thread alone takes the closure out and writes its
-// result. The submitter reads the results only after the round completed,
-// which happens-after every participant finished. So values merely move
-// between threads, which `Send` allows.
+// SAFETY: only participant 0 touches `a` and `result_a` during the round,
+// and only the one thread that sets `b_claimed` touches `b` and `result_b`.
+// The submitter reads the results only after the round completed, which
+// happens-after every participant finished. So values merely move between
+// threads, which `Send` allows.
 unsafe impl<A: Send, B: Send, RA: Send, RB: Send> Sync for JoinJob<A, B, RA, RB> {}
 
 impl<A, B, RA, RB> JoinJob<A, B, RA, RB>
@@ -83,7 +88,7 @@ where
 {
     fn new(a: A, b: B) -> Self {
         Self {
-            next: AtomicUsize::new(0),
+            b_claimed: AtomicBool::new(false),
             a: UnsafeCell::new(Some(a)),
             b: UnsafeCell::new(Some(b)),
             result_a: UnsafeCell::new(None),
@@ -91,28 +96,25 @@ where
         }
     }
 
-    /// Claims and runs tasks until none are left.
-    fn run_unclaimed(&self) {
-        loop {
-            // Relaxed: the counter only decides ownership; the data each
-            // owner touches is never shared with another thread meanwhile.
-            match self.next.fetch_add(1, Ordering::Relaxed) {
-                0 => {
-                    // SAFETY: index 0 is claimed exactly once (see `Sync`).
-                    let task = unsafe { (*self.a.get()).take() };
-                    let result = task.expect("join task claimed twice")();
-                    // SAFETY: as above.
-                    unsafe { *self.result_a.get() = Some(result) };
-                }
-                1 => {
-                    // SAFETY: index 1 is claimed exactly once (see `Sync`).
-                    let task = unsafe { (*self.b.get()).take() };
-                    let result = task.expect("join task claimed twice")();
-                    // SAFETY: as above.
-                    unsafe { *self.result_b.get() = Some(result) };
-                }
-                _ => return,
-            }
+    /// Participant `me`'s share of the round.
+    fn run_share(&self, me: usize) {
+        if me == 0 {
+            // SAFETY: a round runs participant 0 once, on one thread.
+            let task = unsafe { (*self.a.get()).take() };
+            let result = task.expect("join task claimed twice")();
+            // SAFETY: as above.
+            unsafe { *self.result_a.get() = Some(result) };
+        }
+        // Relaxed: the flag only decides ownership; the data its owner
+        // touches is never shared with another thread meanwhile. The load
+        // spares latecomers the write.
+        if !self.b_claimed.load(Ordering::Relaxed) && !self.b_claimed.swap(true, Ordering::Relaxed)
+        {
+            // SAFETY: only one thread gets here (see `Sync`).
+            let task = unsafe { (*self.b.get()).take() };
+            let result = task.expect("join task claimed twice")();
+            // SAFETY: as above.
+            unsafe { *self.result_b.get() = Some(result) };
         }
     }
 

@@ -167,10 +167,12 @@ fn thread_token() -> usize {
 /// * the thread that started its lane may have had the same, and waits in
 ///   the lane's `join` for this half.
 ///
-/// So each lane checks its own thread (`owner` is the token of the thread
-/// that started it, so a lane can tell whether it was stolen; the stolen
-/// lane itself is not something to wait on) and hands the result down in
-/// `may_sleep`, which is `true` at the top.
+/// So a lane that runs on another thread than the one that started it
+/// (`owner` is that thread's token) checks the thread it is on; the stolen
+/// lane itself, which only waits for the scope, does not count. A lane that
+/// stayed on its thread sits right on top of the one that started it, which
+/// has checked already. The result is handed down in `may_sleep`, which is
+/// `true` at the top.
 fn help_in_lanes(
     pool: &ThreadPool,
     scope: &Scope<'_>,
@@ -179,10 +181,10 @@ fn help_in_lanes(
     owner: usize,
 ) {
     let here = thread_token();
-    let this_lane_stolen = usize::from(here != owner);
-    let waited_on_below =
-        (TASKS_RUNNING_HERE.get() + pool::stolen_jobs_running()).saturating_sub(this_lane_stolen);
-    let may_sleep = may_sleep && waited_on_below == 0;
+    let waited_on_below = here != owner
+        // Not counted at all when the lane is a worker's share of a round.
+        && (TASKS_RUNNING_HERE.get() + pool::stolen_jobs_running()).saturating_sub(1) > 0;
+    let may_sleep = may_sleep && !waited_on_below;
     if lanes <= 1 {
         scope.work(may_sleep);
     } else {
