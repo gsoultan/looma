@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-//! NUMA topology for the `affinity` feature: which node each CPU is on.
+//! CPU topology for the `affinity` feature: which NUMA node each CPU is on,
+//! and which CPUs are hardware threads of the same physical core.
 //!
 //! Only Linux (and Android) report it, in
 //! `/sys/devices/system/node/node<N>/cpulist`. Elsewhere, and when that
@@ -9,6 +10,7 @@
 //! leaves the pool's behaviour exactly as without NUMA support. Reading it
 //! happens once, when a pinned pool is built.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 /// The NUMA node of each CPU, indexed by CPU id.
@@ -43,15 +45,29 @@ impl Topology {
                 continue;
             };
             let list = std::fs::read_to_string(entry.path().join("cpulist")).ok()?;
-            for cpu in parse_cpu_list(list.trim())? {
-                if topology.node_of_cpu.len() <= cpu {
-                    topology.node_of_cpu.resize(cpu + 1, 0);
-                }
-                topology.node_of_cpu[cpu] = node;
-            }
-            topology.nodes += 1;
+            topology.add_node(node, &parse_cpu_list(list.trim())?);
         }
         (topology.nodes > 0).then_some(topology)
+    }
+
+    /// A made-up topology with the given CPUs on each node.
+    #[cfg(test)]
+    pub(super) fn from_nodes(nodes: &[&[usize]]) -> Self {
+        let mut topology = Self::default();
+        for (node, cpus) in (0..).zip(nodes) {
+            topology.add_node(node, cpus);
+        }
+        topology
+    }
+
+    fn add_node(&mut self, node: u32, cpus: &[usize]) {
+        for &cpu in cpus {
+            if self.node_of_cpu.len() <= cpu {
+                self.node_of_cpu.resize(cpu + 1, 0);
+            }
+            self.node_of_cpu[cpu] = node;
+        }
+        self.nodes += 1;
     }
 
     /// Number of nodes that were found (0 if unknown).
@@ -70,6 +86,44 @@ impl Topology {
         if self.nodes > 1 {
             cpus.sort_by_key(|&cpu| self.node_of(cpu));
         }
+    }
+}
+
+/// Reorders `cpus` so that the first `n` of them cover as many physical
+/// cores as possible, for any `n`: one hardware thread of every core, then
+/// the second thread of every core, and so on, otherwise keeping the order.
+///
+/// Leaves `cpus` as it is where the system does not report siblings.
+pub(super) fn separate_cores_first(cpus: &mut [usize]) {
+    if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        not(miri)
+    )) {
+        order_by_thread(cpus, |cpu| {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+            parse_cpu_list(std::fs::read_to_string(path).ok()?.trim())
+        });
+    }
+}
+
+/// [`separate_cores_first`] with the CPUs of `cpu`'s physical core given by
+/// `siblings`; a CPU it knows nothing about counts as a core of its own.
+fn order_by_thread(cpus: &mut [usize], siblings: impl Fn(usize) -> Option<Vec<usize>>) {
+    let mut used: HashMap<usize, usize> = HashMap::new();
+    // Ranked among the CPUs in the list only: if just the second thread of
+    // a core may be used, it is that core's first.
+    let mut ranked: Vec<(usize, usize)> = cpus
+        .iter()
+        .map(|&cpu| {
+            let core = siblings(cpu).and_then(|cpus| cpus.into_iter().min());
+            let threads = used.entry(core.unwrap_or(cpu)).or_default();
+            *threads += 1;
+            (*threads, cpu)
+        })
+        .collect();
+    ranked.sort_by_key(|&(thread, _)| thread);
+    for (slot, (_, cpu)) in cpus.iter_mut().zip(ranked) {
+        *slot = cpu;
     }
 }
 
@@ -94,7 +148,7 @@ fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Topology, parse_cpu_list};
+    use super::{Topology, order_by_thread, parse_cpu_list, separate_cores_first};
 
     #[test]
     fn parses_cpu_lists() {
@@ -156,10 +210,35 @@ mod tests {
     }
 
     #[test]
+    fn one_thread_per_core_comes_first() {
+        // Siblings numbered `n` and `n + 4`, as on many servers.
+        let mut cpus: Vec<usize> = (0..8).collect();
+        order_by_thread(&mut cpus, |cpu| Some(vec![cpu % 4, cpu % 4 + 4]));
+        assert_eq!(cpus, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // Siblings numbered next to each other.
+        let pairs = |cpu: usize| Some(vec![cpu & !1, cpu | 1]);
+        order_by_thread(&mut cpus, pairs);
+        assert_eq!(cpus, vec![0, 2, 4, 6, 1, 3, 5, 7]);
+
+        // CPU 2 is not allowed, so its sibling 3 stands for that core.
+        let mut cpus = vec![0, 1, 3];
+        order_by_thread(&mut cpus, pairs);
+        assert_eq!(cpus, vec![0, 3, 1]);
+
+        // Unknown siblings: nothing changes.
+        let mut cpus = vec![0, 1, 2, 3];
+        order_by_thread(&mut cpus, |_| None);
+        assert_eq!(cpus, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
     fn detect_does_not_fail() {
         let topology = Topology::detect();
         let mut cpus = vec![3, 2, 1, 0];
         topology.order_by_node(&mut cpus);
-        assert_eq!(cpus.len(), 4);
+        separate_cores_first(&mut cpus);
+        cpus.sort_unstable();
+        assert_eq!(cpus, vec![0, 1, 2, 3]);
     }
 }

@@ -159,7 +159,11 @@ impl ThreadPoolBuilder {
         self
     }
 
-    /// Pins worker `i` to core `i` (wrapping), so workers do not migrate.
+    /// Pins every worker to a CPU of its own, so workers do not migrate.
+    ///
+    /// On Linux, a pool with fewer threads than there are CPUs uses separate
+    /// physical cores before it uses the second hardware thread of any core.
+    /// A pool with more threads than CPUs starts over from the first CPU.
     ///
     /// To choose which cores, use [`pin_to_cores`](Self::pin_to_cores)
     /// instead.
@@ -172,9 +176,10 @@ impl ThreadPoolBuilder {
         self
     }
 
-    /// Confines the pool to the given cores: worker `i` is pinned to
-    /// `cores[i % cores.len()]`, and the default thread count becomes
-    /// `cores.len()`.
+    /// Confines the pool to the given cores: every worker is pinned to one
+    /// of them, and the default thread count becomes `cores.len()`. A pool
+    /// with fewer threads uses the lowest-numbered cores of the list; one
+    /// with more threads puts several on a core.
     ///
     /// Use this to keep the pool off cores reserved for something else,
     /// such as an I/O runtime or a latency-sensitive thread. Core ids are
@@ -211,7 +216,7 @@ impl ThreadPoolBuilder {
             .or_else(|| NonZeroUsize::new(self.cores.len()))
             .or_else(|| thread::available_parallelism().ok())
             .map_or(1, NonZeroUsize::get);
-        let cores = CoreIds::detect(self.pin_threads, &self.cores);
+        let cores = CoreIds::detect(self.pin_threads, &self.cores, participants);
         let registry = Arc::new(Registry::new(
             participants,
             self.spin,
@@ -307,9 +312,10 @@ impl Error for BuildError {
     }
 }
 
-/// CPUs to pin workers to, in pinning order; empty when pinning is off or
-/// unsupported. With automatic pinning on a NUMA machine the CPUs are
-/// ordered node by node, so that consecutive participants share a node.
+/// CPUs to pin workers to, in pinning order and no more than there are
+/// participants; empty when pinning is off or unsupported. On a NUMA machine
+/// they are ordered node by node, so that consecutive participants share a
+/// node.
 #[cfg(feature = "affinity")]
 struct CoreIds {
     cpus: Vec<usize>,
@@ -321,7 +327,7 @@ struct CoreIds;
 impl CoreIds {
     /// `chosen` wins over `pin_all`, which pins to every available core.
     #[cfg(feature = "affinity")]
-    fn detect(pin_all: bool, chosen: &[usize]) -> Self {
+    fn detect(pin_all: bool, chosen: &[usize], participants: usize) -> Self {
         let cores = if !chosen.is_empty() {
             super::affinity::Cores::from_list(chosen)
         } else if pin_all {
@@ -333,13 +339,25 @@ impl CoreIds {
             };
         };
         let mut cpus: Vec<usize> = cores.iter().collect();
-        let topology = super::numa::Topology::detect();
+        if participants < cpus.len() && chosen.is_empty() {
+            super::numa::separate_cores_first(&mut cpus);
+        }
+        Self::placed(cpus, super::numa::Topology::detect(), participants)
+    }
+
+    /// Uses the first `participants` of `cpus`. They are picked before
+    /// ordering them by node: the other way round, a pool with a thread per
+    /// physical core would fill both hardware threads of every core on the
+    /// first node and leave the other nodes idle.
+    #[cfg(feature = "affinity")]
+    fn placed(mut cpus: Vec<usize>, topology: super::numa::Topology, participants: usize) -> Self {
+        cpus.truncate(participants);
         topology.order_by_node(&mut cpus);
         Self { cpus, topology }
     }
 
     #[cfg(not(feature = "affinity"))]
-    fn detect(_pin_all: bool, _chosen: &[usize]) -> Self {
+    fn detect(_pin_all: bool, _chosen: &[usize], _participants: usize) -> Self {
         Self
     }
 
@@ -385,4 +403,46 @@ impl CoreIds {
 
     #[cfg(not(feature = "affinity"))]
     fn pin(_core: Option<usize>) {}
+}
+
+#[cfg(all(test, feature = "affinity", not(loom)))]
+mod tests {
+    use super::CoreIds;
+    use crate::pool::numa::Topology;
+
+    /// Two sockets of four cores; hardware threads `n` and `n + 8` share a
+    /// core, so CPUs 0-3 and 8-11 are on node 0.
+    fn placed(participants: usize) -> CoreIds {
+        let topology =
+            Topology::from_nodes(&[&[0, 1, 2, 3, 8, 9, 10, 11], &[4, 5, 6, 7, 12, 13, 14, 15]]);
+        CoreIds::placed((0..16).collect(), topology, participants)
+    }
+
+    #[test]
+    fn a_thread_per_physical_core_uses_every_core_of_both_nodes() {
+        let cores = placed(8);
+        assert_eq!(cores.cpus, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        let nodes = cores.nodes(8);
+        assert_eq!(
+            (nodes.len(), nodes.peers(0), nodes.peers(7)),
+            (2, 0..4, 4..8)
+        );
+    }
+
+    #[test]
+    fn hardware_threads_are_added_after_every_core_is_used() {
+        assert_eq!(placed(10).cpus, vec![0, 1, 2, 3, 8, 9, 4, 5, 6, 7]);
+        assert_eq!(
+            placed(16).cpus,
+            vec![0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15]
+        );
+    }
+
+    #[test]
+    fn more_threads_than_cpus_wrap_around() {
+        let cores = placed(20);
+        assert_eq!(cores.cpus.len(), 16);
+        assert_eq!(cores.get(17), Some(1));
+        assert_eq!(cores.nodes(20).participants(), 20);
+    }
 }
