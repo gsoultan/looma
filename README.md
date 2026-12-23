@@ -164,8 +164,8 @@ feature).
 
 | | |
 |---|---|
-| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, and integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`); `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_windows` |
-| Adapters | `map`, `filter`, `filter_map`, `copied`, `cloned`, `enumerate`, `zip`, `take`, `skip`, `step_by`, `map_init`, `fold`, `with_min_len`, `with_cancel` |
+| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, and integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`); `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_windows`; `par_bridge()` on any sequential iterator |
+| Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `copied`, `cloned`, `enumerate`, `zip`, `chain`, `rev`, `take`, `skip`, `step_by`, `map_init`, `fold`, `with_min_len`, `with_cancel` |
 | Consumers | `for_each`, `for_each_init`, `reduce`, `sum`, `product`, `count`, `min`, `max`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `collect`, `collect_into_vec`, `par_extend`, `unzip`, `partition` |
 | Early exit | `find_any`, `find_first`, `find_map_any`, `find_map_first`, `any`, `all`, `position_any`, `position_first`, `try_for_each`, `try_reduce` |
 | Sorting | `par_sort`, `par_sort_by`, `par_sort_by_key`, `par_sort_unstable`, `par_sort_unstable_by`, `par_sort_unstable_by_key` |
@@ -174,7 +174,9 @@ Each thread runs its share of the chain as an ordinary sequential
 iterator, so the compiler inlines and vectorizes it like a hand-written
 loop. No consumer allocates except the ones that build a result
 (`collect`, `par_extend`, `unzip`, `partition`): once when the length is
-known, plus one buffer per thread after a `filter`. `collect` builds a
+known, plus one buffer per thread after a `filter` or `flat_map`. (On
+macOS, `par_bridge` also makes one small allocation, for its lock.)
+`collect` builds a
 `Vec`, `String`, `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`,
 `VecDeque`, `BinaryHeap` or `Box<[T]>`, and a `Result` or `Option` of
 any of them, which stops at the first error. `collect_into_vec` reuses a
@@ -361,9 +363,11 @@ src/
 ## Limitations
 
 * **A focused iterator set.** The common sources, adapters and consumers
-  are there, but not all of rayon's: no `flat_map`, `chain`, `rev`,
-  `par_bridge` or `with_max_len`. [MIGRATION.md](MIGRATION.md) lists what
-  to write instead.
+  are there, but not all of rayon's: no `flatten`, `with_max_len` or
+  parallel iterators over maps and sets. [MIGRATION.md](MIGRATION.md)
+  lists what to write instead.
+* **`flat_map` splits the outer iterator only.** What one outer item
+  expands to is processed on one thread.
 * **Compute only.** looma is for CPU-bound work. It has no async support
   and closures should not block on I/O: a blocked thread holds up the
   whole parallel call.
@@ -395,12 +399,12 @@ src/
 Pick looma when parallel calls are frequent and short (per-frame work,
 request handlers, simulation steps), when you need to know that a call
 does not allocate, when idle CPU matters, or when you want deterministic
-float reductions, thread budgets or cancellation. Pick rayon when you need
-its full iterator catalogue (`flat_map`, `chain`, `par_bridge`), parallel
-iterators over hash maps and other collections, or a scheduler that has
-been in production for years. Large memory-bound loops and deep recursive
-`join` perform about the same on both. The two can live in one program;
-each keeps its own threads.
+float reductions, thread budgets or cancellation. Pick rayon when you
+need its full iterator catalogue, parallel iterators over hash maps and
+other collections, or a scheduler that has been in production for years.
+Large memory-bound loops and deep recursive `join` perform about the
+same on both. The two can live in one program; each keeps its own
+threads.
 
 ## looma and kinetio
 

@@ -320,6 +320,26 @@ mod looma_iter {
             .min_by_key(|&&x| x.wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
 
+    pub(super) fn flat_map_sum(data: &[u64]) -> u64 {
+        data.par_iter().flat_map(|&x| 0..x % 16).sum()
+    }
+
+    pub(super) fn chain_sum(a: &[u64], b: &[u64]) -> u64 {
+        a.par_iter().chain(b).sum()
+    }
+
+    pub(super) fn chain_collect(a: &[u64], b: &[u64]) -> Vec<u64> {
+        a.par_iter().chain(b).map(|&x| x * 3).collect()
+    }
+
+    pub(super) fn rev_collect(data: &[u64]) -> Vec<u64> {
+        data.par_iter().rev().map(|&x| x * 3).collect()
+    }
+
+    pub(super) fn bridge_sum(len: usize, work: impl Fn(usize) -> u64 + Sync) -> u64 {
+        (0..len).par_bridge().map(work).sum()
+    }
+
     pub(super) fn sort_unstable(data: &mut [u64]) {
         data.par_sort_unstable();
     }
@@ -480,6 +500,80 @@ fn more_iterators(c: &mut Criterion) {
     group.finish();
 }
 
+/// `flat_map`, `chain`, `rev` and `par_bridge`.
+fn combining_iterators(c: &mut Criterion) {
+    let mut group = c.benchmark_group("par_iter_combining");
+    for len in [10_000usize, 1_000_000] {
+        let data: Vec<u64> = (0..len as u64).collect();
+        let (a, b) = data.split_at(len / 3);
+        group.bench_function(BenchmarkId::new("flat_map_sum/rayon", len), |bench| {
+            bench.iter(|| {
+                black_box(&data)
+                    .par_iter()
+                    .flat_map(|&x| 0..x % 16)
+                    .sum::<u64>()
+            });
+        });
+        // What rayon's docs recommend for short inner iterators.
+        group.bench_function(BenchmarkId::new("flat_map_sum/rayon_iter", len), |bench| {
+            bench.iter(|| {
+                black_box(&data)
+                    .par_iter()
+                    .flat_map_iter(|&x| 0..x % 16)
+                    .sum::<u64>()
+            });
+        });
+        group.bench_function(BenchmarkId::new("flat_map_sum/looma", len), |bench| {
+            bench.iter(|| looma_iter::flat_map_sum(black_box(&data)));
+        });
+        group.bench_function(BenchmarkId::new("chain_sum/rayon", len), |bench| {
+            bench.iter(|| black_box(a).par_iter().chain(b).sum::<u64>());
+        });
+        group.bench_function(BenchmarkId::new("chain_sum/looma", len), |bench| {
+            bench.iter(|| looma_iter::chain_sum(black_box(a), b));
+        });
+        group.bench_function(BenchmarkId::new("chain_collect/rayon", len), |bench| {
+            bench.iter(|| {
+                black_box(a)
+                    .par_iter()
+                    .chain(b)
+                    .map(|&x| x * 3)
+                    .collect::<Vec<_>>()
+            });
+        });
+        group.bench_function(BenchmarkId::new("chain_collect/looma", len), |bench| {
+            bench.iter(|| looma_iter::chain_collect(black_box(a), b));
+        });
+        group.bench_function(BenchmarkId::new("rev_collect/rayon", len), |bench| {
+            bench.iter(|| {
+                black_box(&data)
+                    .par_iter()
+                    .rev()
+                    .map(|&x| x * 3)
+                    .collect::<Vec<_>>()
+            });
+        });
+        group.bench_function(BenchmarkId::new("rev_collect/looma", len), |bench| {
+            bench.iter(|| looma_iter::rev_collect(black_box(&data)));
+        });
+    }
+    // Cheap items measure the lock, expensive ones the spread of the work.
+    let cheap = |i: usize| black_box(i as u64);
+    group.bench_function("bridge_cheap/rayon", |bench| {
+        bench.iter(|| (0..10_000usize).par_bridge().map(cheap).sum::<u64>());
+    });
+    group.bench_function("bridge_cheap/looma", |bench| {
+        bench.iter(|| looma_iter::bridge_sum(10_000, cheap));
+    });
+    group.bench_function("bridge_skewed/rayon", |bench| {
+        bench.iter(|| (0..1000usize).par_bridge().map(skewed_work).sum::<u64>());
+    });
+    group.bench_function("bridge_skewed/looma", |bench| {
+        bench.iter(|| looma_iter::bridge_sum(1000, skewed_work));
+    });
+    group.finish();
+}
+
 /// Several threads each submit their own loop to the same global pool at
 /// once. Before 0.3, looma ran these one after another.
 fn concurrent_submitters(c: &mut Criterion) {
@@ -527,6 +621,7 @@ criterion_group!(
     nested,
     iterators,
     more_iterators,
+    combining_iterators,
     concurrent_submitters
 );
 criterion_main!(benches);

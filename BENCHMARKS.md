@@ -101,6 +101,34 @@ At 1M items the gap comes from splitting: rayon splits the iterator
 recursively down to small leaves, while each looma thread runs one long
 sequential iterator over its share and only steals when it runs dry.
 
+### `flat_map`, `chain`, `rev` and `par_bridge`
+
+From a later run on the same kind of VM with Rust 1.97, with shorter
+measurements (`cargo bench --bench vs_rayon -- par_iter_combining
+--warm-up-time 0.3 --measurement-time 1 --sample-size 20`). `flat_map`
+expands each item to a range of 0 to 15 numbers. `chain` joins one third of
+the items with the other two.
+
+| Benchmark | rayon | looma | looma vs rayon |
+|---|---:|---:|---:|
+| `flat_map` + `sum`, 10k | 553 µs | 11.1 µs | **50x faster** |
+| the same, rayon with `flat_map_iter` | 39.7 µs | 11.1 µs | **3.6x faster** |
+| `chain` + `sum`, 10k | 48.0 µs | 6.49 µs | **7.4x faster** |
+| `chain` + `map` + `collect`, 10k | 56.0 µs | 13.8 µs | **4.1x faster** |
+| `rev` + `map` + `collect`, 10k | 53.5 µs | 14.3 µs | **3.8x faster** |
+| `flat_map` + `sum`, 1M | 38.3 ms | 597 µs | **64x faster** |
+| the same, rayon with `flat_map_iter` | 497 µs | 597 µs | 1.2x slower |
+| `chain` + `sum`, 1M | 196 µs | 84.8 µs | **2.3x faster** |
+| `chain` + `map` + `collect`, 1M | 282 µs | 307 µs | tie |
+| `rev` + `map` + `collect`, 1M | 282 µs | 209 µs | **1.35x faster** |
+| `par_bridge`, 10k trivial items | 1.74 ms | 2.05 ms | 1.18x slower |
+| `par_bridge`, 1k items of uneven work | 386 µs | 382 µs | tie |
+
+rayon's `flat_map` can split the inner iterators too, which costs a lot
+when they are short; its docs recommend `flat_map_iter` for those. looma
+never splits them. With trivial items, `par_bridge` is slower than a
+sequential loop in both libraries, because every item passes through a lock.
+
 ### Large loops: what was tried
 
 For 0.2.0 the piece size of large loops was varied from 1 to 2,048 pieces
