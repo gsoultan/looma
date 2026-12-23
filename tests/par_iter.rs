@@ -770,7 +770,7 @@ fn flat_map_walks_every_kind_of_inner_iterator() {
     }
     pool.install(|| {
         inner!(v.par_chunks(4), v.chunks(4));
-        inner!(v.par_chunks_exact(4), v.chunks_exact(4));
+        inner!(v.par_chunks_exact(4), v.as_chunks::<4>().0);
         inner!(v.par_windows(3), v.windows(3));
         inner!(v.par_iter().cloned(), v.iter().copied());
         inner!(v.par_iter().enumerate(), v.iter().enumerate());
@@ -916,7 +916,10 @@ fn rev_matches_sequential() {
         same!((-9..0i128).into_par_iter().rev(), (-9..0i128).rev());
         same!((5..5u8).into_par_iter().rev(), (5..5u8).rev());
         same!(v.par_chunks(7).rev(), v.chunks(7).rev());
-        same!(v.par_chunks_exact(7).rev(), v.chunks_exact(7).rev());
+        same!(
+            v.par_chunks_exact(7).rev(),
+            v.as_chunks::<7>().0.iter().rev()
+        );
         same!(v.par_windows(4).rev(), v.windows(4).rev());
         same!(
             v.par_iter().map(|x| x + 1).rev(),
