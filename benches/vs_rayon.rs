@@ -586,8 +586,8 @@ fn large_sorts(c: &mut Criterion) {
         .map(|x| (x ^ (x >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 7)
         .collect();
     let mut nearly_sorted: Vec<u64> = (0..data.len() as u64).collect();
-    for pair in data[..data.len() / 50].chunks_exact(2) {
-        let [a, b] = [pair[0], pair[1]].map(|x| x % data.len() as u64);
+    for &pair in data[..data.len() / 50].as_chunks::<2>().0 {
+        let [a, b] = pair.map(|x| x % data.len() as u64);
         nearly_sorted.swap(usize::try_from(a).unwrap(), usize::try_from(b).unwrap());
     }
     let sorts: [(&str, Sort); 4] = [
