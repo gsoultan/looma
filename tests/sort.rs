@@ -110,7 +110,7 @@ fn nearly_sorted_input() {
             }
             values
         };
-        for every in [len, 10_000, 1_000, 100, 30, 10] {
+        for every in [len, 10_000, 1_000, 100, 30, 10, 5, 2] {
             let values = swapped(every);
             inputs.push((format!("1 in {every} swapped"), values.clone()));
             let reversed = values.into_iter().rev().collect();
@@ -142,6 +142,45 @@ fn nearly_sorted_input() {
     });
 }
 
+/// Input in which every item is close to its place, and input that only
+/// looks like that at the pairs the sort may check first.
+#[test]
+fn locally_shuffled_input() {
+    let mut next = random();
+    let mut inputs = Vec::new();
+    for len in [8_193_u64, 70_001, LEN as u64] {
+        for distance in [2, 10, 100, 3_000, len / 2] {
+            let mut values: Vec<u64> = (0..len).map(|i| i + next() % distance).collect();
+            inputs.push((format!("within {distance}"), values.clone()));
+            values.reverse();
+            inputs.push((format!("within {distance}, reversed"), values.clone()));
+            // One long stretch that has nothing to do with the rest.
+            let half = values.len() / 2;
+            for value in &mut values[half + 1..half + 2_000] {
+                *value = next() % len;
+            }
+            inputs.push((format!("within {distance}, disturbed"), values));
+        }
+        // Runs far shorter than the stretches between checked pairs.
+        for run in [6, 40, 300] {
+            let values = (0..len).map(|i| i % run * len + i / run).collect();
+            inputs.push((format!("runs of {run}"), values));
+        }
+    }
+    on_pools(|| {
+        for (name, input) in &inputs {
+            let mut expected = input.clone();
+            expected.sort_unstable();
+            let mut values = input.clone();
+            values.par_sort_unstable();
+            assert!(values == expected, "unstable, {name}, {}", input.len());
+            let mut values = input.clone();
+            values.par_sort();
+            assert!(values == expected, "stable, {name}, {}", input.len());
+        }
+    });
+}
+
 #[test]
 fn stable_keeps_the_order_of_equal_items() {
     let mut inputs = patterns(LEN);
@@ -152,7 +191,6 @@ fn stable_keeps_the_order_of_equal_items() {
     }
     on_pools(|| {
         for (name, input) in &inputs {
-            eprintln!("{name} {} t{}", input.len(), looma::current_num_threads());
             let mut values: Vec<(u64, usize)> = input.iter().copied().zip(0..).collect();
             values.par_sort_by_key(|&(key, _)| key);
             assert!(values.is_sorted(), "{name}");
@@ -187,8 +225,7 @@ fn items_of_every_size() {
 }
 
 /// The comparison may change items that are not `Sync`, so no two threads
-/// may look at the same one at once. The sorts are safe code, so it is
-/// enough that this compiles; the check is for a wrong result.
+/// may look at the same one at once.
 #[test]
 fn items_need_not_be_sync() {
     let mut next = random();
