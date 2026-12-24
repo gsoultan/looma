@@ -188,7 +188,7 @@ fn beside_another_caller(pool: &looma::ThreadPool, data: &[u64]) -> usize {
 
 fn main() {
     let pool = looma::ThreadPool::builder().num_threads(4).build().unwrap();
-    let mut data: Vec<u64> = (0..100_000).collect();
+    let mut data: Vec<u64> = (0..140_000).collect();
     let counter = AtomicU64::new(0);
     let mut tasks: Vec<_> = (0..64u64)
         .map(|i| {
