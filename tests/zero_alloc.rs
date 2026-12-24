@@ -95,6 +95,11 @@ fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64
             data.swap(i, i * 2);
         }
         data.par_sort_unstable();
+        // Every item close to its place, also handled on its own.
+        for (i, x) in (0u64..).zip(&mut *data) {
+            *x = i ^ 0b10_1101;
+        }
+        data.par_sort_unstable();
         black_box(data.par_iter().min_by(Ord::cmp));
         let _ = black_box(
             data.par_iter()

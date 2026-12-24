@@ -160,25 +160,49 @@ looma 0.3.1, looma 0.4.0 and rayon (medians of 3 to 151 rounds):
 | `String`, 1M | unstable | 75.1 ms | 53.4 ms | 40.9 ms | **1.31x faster** |
 | | stable | 155 ms | 109 ms | 103 ms | tie |
 
-rayon 1.12 was ahead of 0.4.0 on nearly sorted input with the unstable sort:
-its quicksort branches on each comparison, which the processor predicts well
-there, while looma's avoids the branch, which pays off on random input.
-Since then looma recognizes such input, splits it with a branching partition
-and puts the items out of place back one by one. `par_sort_unstable` on 10M
-sorted `u64` after swapping random pairs, medians of 20 rounds that
-alternated between the three:
+Since 0.4.0 both sorts are faster on the inputs where rayon 1.12 was still
+level or ahead. A later run on the same kind of VM, medians of 9 to 301
+rounds that alternated between the three:
 
-| Pairs swapped | looma 0.4.0 | rayon | looma | looma vs rayon |
+| Input, stable sort | looma 0.4.0 | rayon | looma | looma vs rayon |
 |---|---:|---:|---:|---:|
-| 0.01% | 52.1 ms | 24.0 ms | 15.2 ms | **1.58x faster** |
-| 0.1% | 55.8 ms | 27.6 ms | 27.7 ms | tie |
-| 1% | 51.0 ms | 35.2 ms | 29.7 ms | **1.18x faster** |
-| 2% | 53.1 ms | 39.4 ms | 38.7 ms | tie |
-| 3% | 53.3 ms | 44.6 ms | 51.8 ms | 1.16x slower |
-| 5% | 54.2 ms | 50.8 ms | 54.2 ms | tie |
+| random `u64`, 10M | 138 ms | 208 ms | 118 ms | **1.76x faster** |
+| 32-byte items, 2M | 63.5 ms | 67.5 ms | 58.6 ms | **1.15x faster** |
+| 64-byte items, 2M | 134 ms | 117 ms | 97.2 ms | **1.21x faster** |
+| `String`, 1M | 122 ms | 117 ms | 87.9 ms | **1.34x faster** |
+| ascending `u64`, 10M | 3.7 ms | 3.9 ms | 3.9 ms | tie |
+| descending `u64`, 10M | 11.5 ms | 11.1 ms | 6.5 ms | **1.70x faster** |
+| sorted, then 1% swapped, 10M | 118 ms | 137 ms | 119 ms | **1.16x faster** |
 
-From about 3% on, looma treats the input as random. Sorted input takes
-2.7 ms (rayon 6.4 ms) and reversed input 4.0 ms (rayon 11.2 ms).
+The stable sort now merges back and forth between the slice and its buffer,
+which moves each item once per round instead of twice, and sorts large items
+by reference first.
+
+| Input, unstable sort | rayon | looma | looma vs rayon |
+|---|---:|---:|---:|
+| 10M sorted `u64`, 0.01% of pairs swapped | 39.0 ms | 30.4 ms | **1.28x faster** |
+| the same, 0.1% | 37.4 ms | 27.1 ms | **1.38x faster** |
+| the same, 1% | 56.1 ms | 41.2 ms | **1.36x faster** |
+| the same, 3% | 66.1 ms | 51.9 ms | **1.27x faster** |
+| the same, 5% | 70.7 ms | 62.7 ms | **1.13x faster** |
+| the same, 7% | 74.7 ms | 86.3 ms | 1.16x slower |
+| the same, 10% | 71.2 ms | 77.0 ms | 1.08x slower |
+| the same, 20% | 88.3 ms | 93.7 ms | 1.06x slower |
+| 10M `u64`, each within 8 places of its own | 81.7 ms | 17.0 ms | **4.80x faster** |
+| the same, reversed | 89.7 ms | 20.9 ms | **4.30x faster** |
+| 10M `u64`, each within 1,000 places | 102 ms | 42.1 ms | **2.43x faster** |
+| 10M sorted `u64`, 1% random ones at the end | 141 ms | 67.0 ms | **2.10x faster** |
+| 32-byte items, 2M | 49.6 ms | 42.0 ms | **1.18x faster** |
+| 64-byte items, 2M | 69.0 ms | 69.0 ms | tie |
+| 64-byte items, 200k | 3.90 ms | 4.32 ms | 1.11x slower |
+
+looma recognizes two kinds of input from a few pairs of items: sorted except
+for some items out of place, which are taken out, sorted and merged back, and
+all items close to their places, where sorting short blocks is almost enough.
+From about 6% of swapped pairs on it treats the input as random. There rayon
+is still ahead: its quicksort branches on each comparison, which the
+processor predicts fairly well on such input, while looma's avoids the
+branch, which pays off on random input.
 
 ### Large loops: what was tried
 
