@@ -334,7 +334,8 @@ src/
 │   ├── sources.rs    slices, Vec, ranges, chunks, windows
 │   ├── adapters.rs   map, filter, zip, take, skip, fold, with_min_len, ...
 │   ├── collect.rs    collect into collections, Result and Option; par_extend
-│   └── sort.rs       par_sort, par_sort_unstable
+│   ├── sort.rs       par_sort_unstable
+│   └── sort/stable.rs  par_sort
 ├── pool/             the runtime
 │   ├── mod.rs        ThreadPool, the split/fold dispatch core, nested splitting
 │   ├── builder.rs    ThreadPoolBuilder, BuildError
@@ -444,8 +445,8 @@ feature).
 * `tests/par_iter.rs`: parallel iterators against their sequential
   equivalents, early exit, cancellation, pool selection, and that owned
   items are dropped exactly once on every path.
-* `tests/sort.rs`: both sorts on random, ordered, repetitive and lopsided
-  inputs, items of many sizes, and comparisons that panic or contradict
+* `tests/sort.rs`: both sorts on random, ordered, nearly ordered, repetitive
+  and lopsided inputs, items of many sizes, and comparisons that panic or contradict
   themselves.
 * `tests/features.rs`: deterministic reductions, budgets, stats and core
   selection, alone and combined.
@@ -462,7 +463,7 @@ feature).
   --test panics --test nested_join --test nested_loops --test features
   --test par_iter --test properties --test scope --test sleep_release
   --test busy_pool`: checks the unsafe code (stack jobs, stolen jobs,
-  disjoint sub-slices, `UnsafeCell` protocols). CI also runs the library's tests under Miri
+  disjoint sub-slices, `UnsafeCell` protocols, stable merges). CI also runs the library's tests under Miri
   on Windows, where Miri checks the real `WaitOnAddress` calls; on Linux
   and macOS Miri cannot run the raw OS calls, so there the portable
   fallback is checked instead.
