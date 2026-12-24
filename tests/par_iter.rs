@@ -701,6 +701,491 @@ fn index_adapters_drop_owned_items_exactly_once() {
 }
 
 #[test]
+fn flat_map_matches_sequential() {
+    let pool = pool();
+    let n = scaled(2000, 90);
+    let words: Vec<String> = (0..n).map(|i| "ab".repeat(i % 5)).collect();
+    pool.install(|| {
+        // Inner ranges, vectors, slices and adapter chains, some empty.
+        let got: Vec<usize> = (0..n).into_par_iter().flat_map(|i| i..i + i % 4).collect();
+        let expected: Vec<usize> = (0..n).flat_map(|i| i..i + i % 4).collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            (0..n).into_par_iter().flat_map(|i| vec![i; i % 3]).count(),
+            (0..n).map(|i| i % 3).sum::<usize>()
+        );
+        let got: Vec<u8> = words
+            .par_iter()
+            .flat_map(|w| {
+                w.as_bytes()
+                    .par_iter()
+                    .copied()
+                    .filter(|&b| b == b'a')
+                    .chain(vec![b'.'])
+            })
+            .collect();
+        let expected: Vec<u8> = words
+            .iter()
+            .flat_map(|w| w.bytes().filter(|&b| b == b'a').chain(*b"."))
+            .collect();
+        assert_eq!(got, expected);
+        // Any sequential iterator.
+        let got: String = words.par_iter().flat_map_iter(|w| w.chars()).collect();
+        assert_eq!(got, words.concat());
+        // Nested, and searched in order.
+        let pairs = (0..20u32)
+            .into_par_iter()
+            .flat_map(|a| (0..a).into_par_iter().flat_map(move |b| b..a));
+        assert_eq!(
+            pairs.clone().sum::<u32>(),
+            (0..20)
+                .flat_map(|a| (0..a).flat_map(move |b| b..a))
+                .sum::<u32>()
+        );
+        assert_eq!(pairs.find_first(|&x| x == 7), Some(7));
+        assert_eq!(
+            (0..n)
+                .into_par_iter()
+                .flat_map(|i| [(i, 0), (i, 1), (i, 2)].to_vec())
+                .find_first(|&(i, k)| i >= 40 && k == 1),
+            Some((40, 1))
+        );
+    });
+}
+
+/// Every adapter and source, walked as the inner iterator of `flat_map`.
+#[test]
+fn flat_map_walks_every_kind_of_inner_iterator() {
+    let pool = pool();
+    let values: Vec<usize> = (0..23).collect();
+    let v = &values;
+    let token = CancelToken::new();
+    /// Compares one inner chain, repeated three times, with its items.
+    macro_rules! inner {
+        ($inner:expr, $expected:expr) => {{
+            let got: Vec<_> = (0..3u8).into_par_iter().flat_map(|_| $inner).collect();
+            let expected: Vec<_> = (0..3).flat_map(|_| $expected).collect();
+            assert_eq!(got, expected, stringify!($inner));
+        }};
+    }
+    pool.install(|| {
+        inner!(v.par_chunks(4), v.chunks(4));
+        inner!(v.par_chunks_exact(4), v.as_chunks::<4>().0);
+        inner!(v.par_windows(3), v.windows(3));
+        inner!(v.par_iter().cloned(), v.iter().copied());
+        inner!(v.par_iter().enumerate(), v.iter().enumerate());
+        inner!(v.par_iter().zip(5..12u8), v.iter().zip(5..12u8));
+        inner!(v.par_iter().take(5), v.iter().take(5));
+        inner!(v.par_iter().skip(5), v.iter().skip(5));
+        inner!(
+            v.clone().into_par_iter().skip(5).take(9),
+            v.clone().into_iter().skip(5).take(9)
+        );
+        inner!(v.par_iter().step_by(4), v.iter().step_by(4));
+        inner!(v.par_iter().with_min_len(9), v.iter());
+        inner!(v.par_iter().with_cancel(&token), v.iter());
+        inner!(
+            v.par_iter().filter_map(|&x| (x % 2 == 0).then_some(x)),
+            v.iter().filter_map(|&x| (x % 2 == 0).then_some(x))
+        );
+        inner!(
+            v.par_iter().map_init(|| 1, |one, x| x + *one),
+            v.iter().map(|x| x + 1)
+        );
+        inner!(
+            v.par_iter().fold(|| 0, |a, x| a + x),
+            [v.iter().sum::<usize>()]
+        );
+        inner!(v.par_iter().rev(), v.iter().rev());
+        inner!(v.par_iter().chain(&v[..3]), v.iter().chain(&v[..3]));
+        inner!(v.iter().par_bridge(), v.iter());
+        inner!(
+            v.par_iter().flat_map_iter(|&x| 0..x),
+            v.iter().flat_map(|&x| 0..x)
+        );
+        inner!(5..=5u8, 5..=5u8);
+        inner!(7..7u8, 7..7u8);
+    });
+    let mut rows = vec![vec![1u32; 9]; 5];
+    pool.install(|| {
+        rows.par_iter_mut().flat_map(|r| r).for_each(|x| *x += 1);
+        rows.par_iter_mut()
+            .flat_map(|r| r.par_chunks_mut(2))
+            .for_each(|c| c[0] *= 10);
+    });
+    for row in rows {
+        assert_eq!(row, [20, 2, 20, 2, 20, 2, 20, 2, 20]);
+    }
+}
+
+#[test]
+fn chain_matches_sequential() {
+    let pool = pool();
+    let n = scaled(3000, 130);
+    let a: Vec<usize> = (0..n).collect();
+    let b: Vec<usize> = (0..n / 3).map(|x| x * 7).collect();
+    let empty: Vec<usize> = Vec::new();
+    pool.install(|| {
+        for (a, b) in [
+            (&a, &b),
+            (&b, &a),
+            (&empty, &a),
+            (&a, &empty),
+            (&empty, &empty),
+        ] {
+            let got: Vec<usize> = a.par_iter().chain(b).copied().collect();
+            let expected: Vec<usize> = a.iter().chain(b).copied().collect();
+            assert_eq!(got, expected);
+            assert_eq!(a.par_iter().chain(b).len(), expected.len());
+            // The indexed adapters and searches count across the seam.
+            for (i, x) in a.par_iter().chain(b).enumerate().collect::<Vec<_>>() {
+                assert_eq!(*x, expected[i]);
+            }
+            let middle = a.len().saturating_sub(5);
+            for take in [0, 3, 10, expected.len() + 1] {
+                assert_eq!(
+                    a.par_iter()
+                        .chain(b)
+                        .skip(middle)
+                        .take(take)
+                        .collect::<Vec<_>>(),
+                    a.iter()
+                        .chain(b)
+                        .skip(middle)
+                        .take(take)
+                        .collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(
+                a.par_iter().chain(b).position_first(|&x| x == 14),
+                expected.iter().position(|&x| x == 14)
+            );
+            // One side without indices.
+            let got: Vec<&usize> = a.par_iter().filter(|x| *x % 3 == 0).chain(b).collect();
+            let expected: Vec<&usize> = a.iter().filter(|x| *x % 3 == 0).chain(b).collect();
+            assert_eq!(got, expected);
+        }
+        assert_eq!(
+            (0..3u8)
+                .into_par_iter()
+                .chain(7..9u8)
+                .chain(vec![1])
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 7, 8, 1]
+        );
+        // A side without items is never asked for any.
+        let inits = AtomicUsize::new(0);
+        let sum = (0..0u32)
+            .into_par_iter()
+            .map_init(|| inits.fetch_add(1, Ordering::Relaxed), |_, x| x)
+            .chain(0..100u32)
+            .sum::<u32>();
+        assert_eq!((sum, inits.into_inner()), (4950, 0));
+    });
+}
+
+#[test]
+#[should_panic(expected = "too long")]
+fn chain_checks_the_combined_length() {
+    let _ = (0..usize::MAX).into_par_iter().chain(0..2usize).count();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one line per source and adapter
+fn rev_matches_sequential() {
+    let pool = pool();
+    let n = scaled(3000, 130);
+    let values: Vec<usize> = (0..n).map(|x| x * 3).collect();
+    let v = &values;
+    /// Compares a chain with the same chain on sequential iterators.
+    macro_rules! same {
+        ($par:expr, $seq:expr) => {
+            assert_eq!(
+                $par.collect::<Vec<_>>(),
+                $seq.collect::<Vec<_>>(),
+                stringify!($par)
+            );
+        };
+    }
+    pool.install(|| {
+        same!(v.par_iter().rev(), v.iter().rev());
+        same!(v.par_iter().rev().rev(), v.iter());
+        same!(v.clone().into_par_iter().rev(), v.clone().into_iter().rev());
+        same!((3..n).into_par_iter().rev(), (3..n).rev());
+        same!((0..=255u8).into_par_iter().rev(), (0..=255u8).rev());
+        same!((-9..0i128).into_par_iter().rev(), (-9..0i128).rev());
+        same!((5..5u8).into_par_iter().rev(), (5..5u8).rev());
+        same!(v.par_chunks(7).rev(), v.chunks(7).rev());
+        same!(
+            v.par_chunks_exact(7).rev(),
+            v.as_chunks::<7>().0.iter().rev()
+        );
+        same!(v.par_windows(4).rev(), v.windows(4).rev());
+        same!(
+            v.par_iter().map(|x| x + 1).rev(),
+            v.iter().map(|x| x + 1).rev()
+        );
+        same!(v.par_iter().copied().rev(), v.iter().copied().rev());
+        same!(v.par_iter().cloned().rev(), v.iter().copied().rev());
+        same!(
+            v.par_iter().map_init(|| 1, |one, x| x + *one).rev(),
+            v.iter().map(|x| x + 1).rev()
+        );
+        same!(v.par_iter().with_min_len(50).rev(), v.iter().rev());
+        same!(v.par_iter().enumerate().rev(), v.iter().enumerate().rev());
+        same!(v.par_iter().rev().enumerate(), v.iter().rev().enumerate());
+        same!(v.par_iter().zip(3..50).rev(), v.iter().zip(3..50).rev());
+        same!(v.par_iter().rev().zip(3..50), v.iter().rev().zip(3..50));
+        same!(
+            (3..50u8).into_par_iter().zip(v.par_iter().rev()),
+            (3..50u8).zip(v.iter().rev())
+        );
+        same!(
+            v.par_iter().chain(&v[..9]).rev(),
+            v.iter().chain(&v[..9]).rev()
+        );
+        same!(
+            v.par_iter().rev().chain(&v[..9]),
+            v.iter().rev().chain(&v[..9])
+        );
+        for k in [0, 1, 2, 7, 64, n - 1, n, n + 1] {
+            same!(v.par_iter().rev().take(k), v.iter().rev().take(k));
+            same!(v.par_iter().rev().skip(k), v.iter().rev().skip(k));
+            same!(v.par_iter().take(k).rev(), v.iter().take(k).rev());
+            same!(v.par_iter().skip(k).rev(), v.iter().skip(k).rev());
+            same!(
+                v.par_iter().enumerate().rev().take(k).rev(),
+                v.iter().enumerate().skip(n.saturating_sub(k))
+            );
+            same!(
+                v.par_iter().zip(9..n).rev().take(k),
+                v.iter().zip(9..n).rev().take(k)
+            );
+            same!(
+                v.par_iter().chain(&v[..9]).rev().take(k),
+                v.iter().chain(&v[..9]).rev().take(k)
+            );
+            same!(
+                v.par_iter().map(|x| x + 1).with_min_len(3).rev().take(k),
+                v.iter().map(|x| x + 1).rev().take(k)
+            );
+            same!(v.par_chunks(7).rev().take(k), v.chunks(7).rev().take(k));
+            same!(v.par_windows(4).rev().take(k), v.windows(4).rev().take(k));
+            same!((9..n).into_par_iter().rev().take(k), (9..n).rev().take(k));
+            if k > 0 {
+                same!(v.par_iter().rev().step_by(k), v.iter().rev().step_by(k));
+                same!(v.par_iter().step_by(k).rev(), v.iter().step_by(k).rev());
+                same!(
+                    v.par_iter().step_by(k).rev().take(3),
+                    v.iter().step_by(k).rev().take(3)
+                );
+            }
+        }
+        assert_eq!(v.par_iter().rev().position_first(|&x| x == 9), Some(n - 4));
+        assert_eq!(
+            v.par_iter().rev().find_first(|&&x| x % 2 == 0),
+            v.iter().rev().find(|&&x| x % 2 == 0)
+        );
+        let mut order = vec![0; n];
+        order
+            .par_iter_mut()
+            .rev()
+            .enumerate()
+            .for_each(|(i, x)| *x = i);
+        order.par_chunks_mut(n).rev().for_each(<[usize]>::reverse);
+        assert!(order.iter().enumerate().all(|(i, &x)| i == x));
+        order.par_iter_mut().rev().take(3).for_each(|x| *x = 0);
+        order.par_chunks_mut(5).rev().take(1).for_each(|c| c[0] = 1);
+        assert_eq!(order[n - 5..], [1, n - 4, 0, 0, 0]);
+    });
+}
+
+#[test]
+fn par_bridge_yields_every_item_once() {
+    let pool = pool();
+    let n = scaled(5000, 150);
+    pool.install(|| {
+        // The order is unspecified.
+        let mut got: Vec<usize> = (0..n).filter(|x| x % 3 == 0).par_bridge().collect();
+        got.sort_unstable();
+        assert_eq!(got, (0..n).step_by(3).collect::<Vec<_>>());
+        assert_eq!(
+            (0..n).par_bridge().map(|x| x * 2).sum::<usize>(),
+            n * (n - 1)
+        );
+        assert_eq!(std::iter::empty::<u8>().par_bridge().count(), 0);
+        assert_eq!(
+            (0..n)
+                .par_bridge()
+                .chain(0..n)
+                .chain((0..n).par_bridge())
+                .count(),
+            3 * n
+        );
+        // From inside another parallel call, and with a budget.
+        let nested: usize = (0..8usize)
+            .into_par_iter()
+            .map(|_| (0..100usize).par_bridge().sum::<usize>())
+            .sum();
+        assert_eq!(nested, 8 * 4950);
+        looma::with_max_threads(2, || assert_eq!((0..n).par_bridge().count(), n));
+    });
+    // Built outside the pool that runs it.
+    let bridge = (0..n).par_bridge();
+    assert_eq!(pool.install(|| bridge.count()), n);
+}
+
+#[test]
+fn par_bridge_runs_items_in_parallel() {
+    let pool = pool();
+    // Each item waits for the other three, so this hangs on fewer threads.
+    let barrier = std::sync::Barrier::new(4);
+    pool.install(|| {
+        (0..4).par_bridge().for_each(|_| {
+            barrier.wait();
+        });
+    });
+}
+
+#[test]
+fn par_bridge_does_not_read_ahead() {
+    let pool = pool();
+    let taken = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    pool.install(|| {
+        (0..scaled(500, 60))
+            .inspect(|_| {
+                let ahead = taken.fetch_add(1, Ordering::SeqCst) - done.load(Ordering::SeqCst);
+                // One item in each of the other threads at most.
+                assert!(ahead <= 3, "{ahead} items were taken early");
+            })
+            .par_bridge()
+            .for_each(|_| {
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+    });
+}
+
+#[test]
+fn par_bridge_stops_early() {
+    let pool = pool();
+    pool.install(|| {
+        // These never end unless every thread stops.
+        assert!((0u64..).par_bridge().find_any(|&x| x == 500).is_some());
+        assert!((0u64..).par_bridge().any(|x| x == 500));
+        assert_eq!(
+            (0u64..)
+                .par_bridge()
+                .try_for_each(|x| if x == 500 { Err(x) } else { Ok(()) }),
+            Err(500)
+        );
+        let token = CancelToken::new();
+        (0u64..).par_bridge().with_cancel(&token).for_each(|x| {
+            if x == 500 {
+                token.cancel();
+            }
+        });
+        let in_closure = panic::catch_unwind(AssertUnwindSafe(|| {
+            (0u64..)
+                .par_bridge()
+                .for_each(|x| assert!(x != 500, "boom"));
+        }));
+        assert!(in_closure.is_err());
+        let in_iterator = panic::catch_unwind(AssertUnwindSafe(|| {
+            (0u64..)
+                .inspect(|&x| assert!(x != 500, "boom"))
+                .par_bridge()
+                .for_each(|_| {});
+        }));
+        assert!(in_iterator.is_err());
+        assert_eq!((0..10).par_bridge().count(), 10);
+    });
+}
+
+/// `next` runs under the bridge's lock. If it makes a parallel call of its
+/// own, the thread may pick up another part of the same bridge meanwhile.
+#[test]
+fn par_bridge_over_an_iterator_that_runs_in_parallel() {
+    let pool = pool();
+    let rounds = scaled(40, 2);
+    // Uneven pauses, so that threads run out of work and steal.
+    let pause = |i: usize| std::thread::sleep(std::time::Duration::from_micros(i as u64 % 3 * 20));
+    pool.install(|| {
+        for _ in 0..rounds {
+            let total: usize = (0..3usize)
+                .into_par_iter()
+                .map(|_| {
+                    (0..12usize)
+                        .inspect(|_| (0..6usize).into_par_iter().for_each(pause))
+                        .par_bridge()
+                        .map(|i| {
+                            (0..6usize).into_par_iter().for_each(pause);
+                            i
+                        })
+                        .sum::<usize>()
+                })
+                .sum();
+            assert_eq!(total, 3 * 66);
+        }
+    });
+}
+
+#[test]
+fn new_adapters_drop_owned_items_exactly_once() {
+    let pool = pool();
+    let n = scaled(2000, 130);
+    let live = Arc::new(AtomicUsize::new(0));
+    let many = |count| Tracked::many(count, &live).into_par_iter();
+    let none_left = |what: &str| assert_eq!(live.load(Ordering::Relaxed), 0, "{what}");
+    pool.install(|| {
+        // Consumed.
+        assert_eq!(many(n).rev().map(|t| t.value).max(), Some(n - 1));
+        assert_eq!(many(n).chain(many(n)).count(), 2 * n);
+        assert_eq!((0..50u8).into_par_iter().flat_map(|_| many(9)).count(), 450);
+        assert_eq!(Tracked::many(n, &live).into_iter().par_bridge().count(), n);
+        none_left("consumed");
+        // Cut short at either end, also inside `flat_map`.
+        assert_eq!(many(n).rev().take(5).rev().skip(2).count(), 3);
+        assert_eq!(many(n).chain(many(n)).rev().take(n + 5).count(), n + 5);
+        assert_eq!(many(n).step_by(7).rev().take(4).count(), 4);
+        assert_eq!(many(n).rev().step_by(7).count(), n.div_ceil(7));
+        let inner = |_| many(40).skip(3).rev().take(30).step_by(4).chain(many(2));
+        assert_eq!((0..9u8).into_par_iter().flat_map(inner).count(), 9 * 10);
+        none_left("cut short");
+        // Never driven.
+        drop(many(n).rev());
+        drop(many(n).skip(3).rev().take(4));
+        drop(many(n).chain(many(n)));
+        drop(Tracked::many(n, &live).into_iter().par_bridge());
+        none_left("never driven");
+        // Early exits.
+        let found = many(n).rev().find_first(|t| t.value == n / 2);
+        assert_eq!(found.map(|t| t.value), Some(n / 2));
+        assert!(many(n).chain(many(n)).any(|t| t.value == 5));
+        assert!(
+            (0..50u8)
+                .into_par_iter()
+                .flat_map(|_| many(9))
+                .any(|t| t.value == 5)
+        );
+        let inner = |_| many(9).skip(1).rev();
+        assert!(
+            (0..50u8)
+                .into_par_iter()
+                .flat_map(inner)
+                .any(|t| t.value == 5)
+        );
+        assert!(
+            Tracked::many(n, &live)
+                .into_iter()
+                .par_bridge()
+                .any(|t| t.value == 5)
+        );
+        none_left("early exit");
+    });
+}
+
+#[test]
 fn windows_exact_chunks_and_inclusive_ranges() {
     let pool = pool();
     let n = scaled(5000, 200);

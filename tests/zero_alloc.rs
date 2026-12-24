@@ -52,6 +52,7 @@ fn fib(pool: &looma::ThreadPool, n: u32) -> u64 {
 
 /// Parallel iterator pipelines: every consumer except an allocating
 /// `collect`, plus `collect_into_vec` into a vector that already has room.
+#[allow(clippy::too_many_lines)] // one statement per API
 fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64>) {
     use looma::prelude::*;
 
@@ -127,6 +128,34 @@ fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64
                 .fold(|| 0u64, |acc, &x| acc.wrapping_add(x))
                 .reduce(|| 0, u64::wrapping_add),
         );
+
+        // Combining iterators, also with owned adapters inside `flat_map`.
+        let (head, tail) = data.split_at(data.len() / 3);
+        black_box(
+            head.par_iter()
+                .chain(tail)
+                .rev()
+                .map(|x| x & 1)
+                .sum::<u64>(),
+        );
+        black_box(
+            (0..500usize)
+                .into_par_iter()
+                .flat_map(|i| {
+                    data[i..]
+                        .par_iter()
+                        .skip(i)
+                        .rev()
+                        .take(20)
+                        .chain(&data[..i])
+                })
+                .count(),
+        );
+        black_box(head.par_iter().flat_map_iter(|&x| [x, x ^ 1]).max());
+        // Where std's `Mutex` needs a heap allocation, so does `par_bridge`.
+        if !cfg!(target_vendor = "apple") {
+            black_box((0..1000u64).par_bridge().map(|x| x * 2).sum::<u64>());
+        }
 
         // Early exits, hit and miss.
         let needle = data[data.len() / 2];

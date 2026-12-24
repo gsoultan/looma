@@ -213,6 +213,71 @@ fn iterator_chains_match_sequential() {
     }
 }
 
+#[test]
+fn combined_iterators_match_sequential() {
+    let pools = pools();
+    // How many items an inner iterator keeps.
+    let small = |x: u64| usize::try_from(x % 9).unwrap();
+    for seed in 0..CASES {
+        let mut rng = Rng::new(seed + 20_000);
+        let pool = &pools[rng.below(pools.len())];
+        let len = rng.len();
+        let values: Vec<u64> = (0..len as u64)
+            .map(|i| i.wrapping_mul(2_654_435_761) % 1000)
+            .collect();
+        let (skip, take, step, min) = (
+            rng.below(50),
+            rng.below(len + 10),
+            1 + rng.below(5),
+            1 + rng.below(3000),
+        );
+        let context = format!(
+            "seed {seed}: {} threads, len {len}, skip {skip}, take {take}, step {step}, min {min}",
+            pool.num_threads()
+        );
+        pool.install(|| {
+            with_random_budget(&mut rng, || {
+                let got: Vec<(usize, u64)> = values
+                    .par_iter()
+                    .copied()
+                    .enumerate()
+                    .rev()
+                    .skip(skip)
+                    .chain(values.par_iter().copied().zip(0..take).map(|(x, i)| (i, x)))
+                    .step_by(step)
+                    .take(take)
+                    .rev()
+                    .with_min_len(min)
+                    .collect();
+                let mut expected: Vec<(usize, u64)> = values
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .rev()
+                    .skip(skip)
+                    .chain(values.iter().copied().take(take).enumerate())
+                    .step_by(step)
+                    .take(take)
+                    .collect();
+                expected.reverse();
+                assert_eq!(got, expected, "{context}");
+
+                let inner = |&x: &u64| values.par_iter().skip(skip).step_by(step).take(small(x));
+                let got: Vec<&u64> = values.par_iter().take(500).flat_map(inner).collect();
+                let inner = |&x: &u64| values.iter().skip(skip).step_by(step).take(small(x));
+                let expected: Vec<&u64> = values.iter().take(500).flat_map(inner).collect();
+                assert_eq!(got, expected, "{context}");
+
+                let mut got: Vec<u64> = values.iter().copied().par_bridge().collect();
+                got.sort_unstable();
+                let mut expected = values.clone();
+                expected.sort_unstable();
+                assert_eq!(got, expected, "{context}");
+            });
+        });
+    }
+}
+
 /// Hammers the sleep and wake-up paths: pools that never spin, tiny calls,
 /// nested joins, concurrent submitters, and pools built and dropped while
 /// in use. Fails by hanging or by a wrong result.
