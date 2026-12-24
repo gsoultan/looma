@@ -89,7 +89,7 @@ or add it to `Cargo.toml`:
 
 ```toml
 [dependencies]
-looma = "0.3"
+looma = "0.4"
 ```
 
 Optional features: `stats` (live per-thread counters) and `affinity` (pin
@@ -483,7 +483,7 @@ Bump `version` in `Cargo.toml`, add the release to `CHANGELOG.md`, merge to
 `main`, then push a matching tag:
 
 ```sh
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.4.0 && git push origin v0.4.0
 ```
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the

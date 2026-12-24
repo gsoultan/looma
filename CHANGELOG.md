@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
 ### Added
 
 - A call from a second thread while the pool is busy now uses the threads
@@ -230,7 +232,8 @@ First release.
 - No heap allocation per parallel call, checked by a counting-allocator
   test; unsafe code checked with Miri, lock-free structures with loom.
 
-[Unreleased]: https://github.com/gsoultan/looma/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/gsoultan/looma/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/gsoultan/looma/releases/tag/v0.4.0
 [0.3.1]: https://github.com/gsoultan/looma/releases/tag/v0.3.1
 [0.3.0]: https://github.com/gsoultan/looma/releases/tag/v0.3.0
 [0.2.0]: https://github.com/gsoultan/looma/releases/tag/v0.2.0
