@@ -9,10 +9,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `par_sort_unstable` is faster on nearly sorted input, the one common case
-  where rayon was clearly ahead. On a 4-core VM, 10M sorted `u64` of which
-  1% were swapped take 30 ms (51 ms in 0.4.0, rayon 35 ms), and 15 ms with
-  0.01% swapped (52 ms in 0.4.0, rayon 24 ms). Sorted and reversed input is
-  now checked and reversed in parallel, about 3 times as fast.
+  where rayon was clearly ahead. On a 4-core VM it is now 1.1 to 1.4 times
+  as fast as rayon with up to 5% of 10M sorted `u64` swapped, and 2.4 to 4.8
+  times when all items are close to their places. Sorted and reversed input
+  is now checked and reversed in parallel, about 3 times as fast.
+- `par_sort` is faster on items larger than 24 bytes, strings, large slices
+  and descending input. 2M items of 64 bytes take 97 ms (134 ms in 0.4.0,
+  rayon 117 ms), 1M strings 88 ms (122 ms in 0.4.0, rayon 117 ms).
+
+### Internal
+
+- The stable sort merges through a buffer with `unsafe` code of its own, in
+  `src/iter/sort/stable.rs`. Its tests also run under Miri and let every
+  comparison panic in turn. The unstable sort is still safe code.
 
 ## [0.4.0] - 2026-12-24
 
