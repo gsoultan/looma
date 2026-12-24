@@ -63,11 +63,9 @@ use them before `filter`, `filter_map` or `flat_map`, not after.
 * **`par_bridge` hands out one ticket per thread.** As in rayon, threads
   take turns pulling one item at a time and the order is lost. When it is
   chained with a much longer iterator, one thread may get all of its items.
-* **One round at a time per pool.** A call from another thread while the
-  pool is busy works through its own range on its own thread and moves
-  the rest onto the pool once it is free, instead of interleaving with the
-  running call. Calls made from inside a parallel closure run in parallel
-  through work stealing.
+* **The first caller has priority.** A call from another thread while the
+  pool is busy runs on that thread, and pool threads join it only when they
+  run out of work in the first call. rayon mixes the work of all callers.
 * **The iterator traits are sealed.** You can use every adapter and
   consumer, but not implement `ParallelIterator` for your own type.
   Expose your data as a slice or an index range instead.

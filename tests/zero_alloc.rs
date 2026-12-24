@@ -181,6 +181,40 @@ fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64
     });
 }
 
+/// Calls made while another thread has the pool, which idle workers join.
+/// Returns how often they allocated.
+fn beside_another_caller(pool: &looma::ThreadPool, data: &[u64]) -> usize {
+    use std::sync::atomic::AtomicBool;
+
+    let (holding, done) = (AtomicBool::new(false), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let hold = || {
+                holding.store(true, Ordering::Release);
+                while !done.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            };
+            pool.join(hold, hold);
+        });
+        while !holding.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let calls = || {
+            black_box(pool.map_reduce(0..data.len(), || 0, |i| data[i], u64::wrapping_add));
+            pool.for_each_index(0..5, |i| {
+                black_box(data[i]);
+            });
+            black_box(fib(pool, 12));
+        };
+        // Warm up: the spawned thread allocates as well while it starts.
+        calls();
+        let allocations = allocations_during(|| (0..200).for_each(|_| calls()));
+        done.store(true, Ordering::Release);
+        allocations
+    })
+}
+
 fn main() {
     let pool = looma::ThreadPool::builder().num_threads(4).build().unwrap();
     let mut data: Vec<u64> = (0..140_000).collect();
@@ -254,7 +288,12 @@ fn main() {
         allocations, 0,
         "parallel calls allocated {allocations} times"
     );
+    let allocations = beside_another_caller(&pool, &data);
+    assert_eq!(
+        allocations, 0,
+        "calls beside another caller allocated {allocations} times"
+    );
     println!(
-        "zero_alloc: ok (0 allocations across 200 rounds of every non-allocating API, including parallel iterators, sorts, early exits, fallible consumers, cancellation, nested joins, nested loops, deterministic reductions and thread budgets)"
+        "zero_alloc: ok (0 allocations across 200 rounds of every non-allocating API, also beside another caller, including parallel iterators, sorts, early exits, fallible consumers, cancellation, nested joins, nested loops, deterministic reductions and thread budgets)"
     );
 }

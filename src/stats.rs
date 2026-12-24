@@ -17,7 +17,8 @@ use crate::sync::CachePadded;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WorkerStats {
-    /// Parallel calls this participant did work in.
+    /// Parallel calls this participant did work in. Calls made while another
+    /// thread had the pool count for participant 0.
     pub rounds: u64,
     /// Loop items (indices) this participant processed.
     pub items: u64,

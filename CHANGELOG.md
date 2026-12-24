@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A call from a second thread while the pool is busy now uses the threads
+  that the first call leaves idle. It used to run on its own thread alone
+  until the pool was free. Workers join it through work stealing when they
+  run out of work in the first call or sit between two calls. The first
+  caller never waits for a worker that is helping another one, except in
+  `broadcast`, which runs on every thread. Thread budgets
+  (`with_max_threads`) hold for these calls too, and they do not allocate.
+  On 4 threads, a 42 ms loop beside a `join` that holds two of them went
+  from 44 ms to 23 ms (rayon: 22 ms).
+- `examples/contention.rs` compares looma and rayon when several threads
+  call into one pool.
 - Adapters `flat_map`, `flat_map_iter`, `chain` and `rev`, and
   `par_bridge` (trait `ParallelBridge`, in the prelude), which makes a
   parallel iterator from any sequential one. They work as in rayon, except
@@ -23,6 +34,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every thread instead of one, and the stable sort's merges run in
   parallel, the last one included. Input that is already sorted, reversed
   or full of equal items gains the most, up to 10 times.
+- `join` always runs its first closure on the calling thread. The second
+  one runs on a worker, or on the calling thread if no worker is free.
+
+### Fixed
+
+- Threads that help with a `scope` started inside another parallel call no
+  longer leave it early when they arrive before the first task is spawned.
+
+### Internal
+
+- loom models of rounds that run beside another caller's `join`, and
+  `tests/busy_pool.rs`, which CI also runs under Miri.
 
 ## [0.3.1] - 2026-12-23
 

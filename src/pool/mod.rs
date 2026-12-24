@@ -5,16 +5,20 @@
 
 #[cfg(feature = "affinity")]
 mod affinity;
+mod attendance;
 mod builder;
 mod context;
 pub(crate) use context::with_current;
 pub use context::with_max_threads;
 pub(crate) use stealing::stolen_jobs_running;
 pub(crate) mod global;
+mod guest_call;
+mod guests;
 mod job;
 #[cfg(feature = "affinity")]
 mod numa;
 mod registry;
+mod round_end;
 mod stack_job;
 mod stealing;
 
@@ -22,9 +26,10 @@ use core::fmt;
 use core::ops::Range;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub use builder::{BuildError, ThreadPoolBuilder};
-use registry::Registry;
+use registry::{Registry, Session};
 
 use crate::sched;
 
@@ -32,10 +37,20 @@ use crate::sched;
 /// pieces balance uneven work better; fewer cost less bookkeeping.
 const NESTED_LEAVES_PER_THREAD: usize = 8;
 
-/// How many pieces per pool thread a loop is cut into while it runs on
-/// its calling thread because the pool is busy with another call. Between
-/// two pieces, the caller checks whether the pool has become free.
-const BUSY_PIECES_PER_THREAD: usize = 16;
+/// How long a loop that finds the pool busy runs on its calling thread
+/// alone, ready to take the pool when it is free, before it offers work to
+/// idle workers. Sharing a shorter loop costs more than it gains: the caller
+/// pays several microseconds to wake a worker, and a worker that is away
+/// misses the other caller's next round.
+const GUEST_WORKS_ALONE: Duration = if cfg!(miri) {
+    Duration::ZERO
+} else {
+    Duration::from_micros(60)
+};
+
+/// A guest's loop with fewer pieces than this offers all of them at once: its
+/// items may be long, and even one of them would be a large part of the loop.
+const FEW_PIECES: usize = 16;
 
 /// A fixed set of worker threads that run data-parallel loops.
 ///
@@ -76,8 +91,8 @@ impl ThreadPool {
         }
     }
 
-    /// The participant index of the current thread if it is running inside
-    /// a round of this pool.
+    /// The index of the current thread if it is running inside a round or a
+    /// guest's call of this pool, as [`Registry::join`] takes it.
     pub(crate) fn current_participant(&self) -> Option<usize> {
         context::current()
             .filter(|participant| participant.is_in(&self.registry))
@@ -133,9 +148,16 @@ impl ThreadPool {
             return;
         }
 
-        let Some((session, range)) =
-            self.install(|| self.begin_or_work_here(range, min_len, active, init, fold, finish))
-        else {
+        let mut range = range;
+        let leaf = (len / (active * NESTED_LEAVES_PER_THREAD)).max(min_len);
+        let session = self.registry.try_begin(self).or_else(|| {
+            // Another thread is running a call on this pool. Waiting for it
+            // would leave this thread idle, so it starts on the work itself.
+            (len / leaf >= FEW_PIECES)
+                .then(|| self.begin_or_start_alone(&mut range, leaf, init, fold, finish))?
+        });
+        let Some(session) = session else {
+            self.split_as_guest(range, leaf, active, init, fold, finish);
             return;
         };
         let active = active.min(range.len().div_ceil(min_len));
@@ -148,7 +170,7 @@ impl ThreadPool {
             let grain =
                 sched::partition(slots, round).max(u32::try_from(min_len).unwrap_or(u32::MAX));
             session.run(active, &|me| {
-                let counters = self.registry.stats().of(me);
+                let counters = self.registry.counters(me);
                 let near = self.registry.node_peers(me);
                 finish(sched::fold(
                     slots,
@@ -167,56 +189,106 @@ impl ThreadPool {
 }
 
 impl ThreadPool {
-    /// Starts a session for a top-level loop over `range`.
-    ///
-    /// If another thread is running a call on this pool, waiting for it
-    /// would leave this thread idle while every core is busy anyway. So
-    /// this thread folds the range itself, piece by piece, and retries
-    /// after each piece; once the pool is free, the rest of the range goes
-    /// to the pool. Returns the session and the part of `range` left for
-    /// it, or `None` if this thread did the whole range (and called
-    /// `finish` on its state).
-    fn begin_or_work_here<'p, S, I, F, D>(
-        &'p self,
-        mut range: Range<usize>,
-        min_len: usize,
-        active: usize,
+    /// Folds `range` in `leaf`-sized pieces and offers every one of them to
+    /// other threads, for a guest's loop with few pieces.
+    fn split_all<S, I, F, D>(
+        &self,
+        range: Range<usize>,
+        leaf: usize,
         init: &I,
         fold: &F,
         finish: &D,
-    ) -> Option<(registry::Session<'p>, Range<usize>)>
-    where
+    ) where
         I: Fn() -> S + Sync,
         F: Fn(S, Range<usize>) -> S + Sync,
         D: Fn(S) + Sync,
     {
-        if let Some(session) = self.registry.try_begin(self) {
-            return Some((session, range));
+        if range.len() <= leaf {
+            let me = self
+                .current_participant()
+                .expect("called in a guest's call");
+            self.registry.counters(me).items(range.len());
+            finish(fold(init(), range));
+            return;
         }
-        // About the grain each participant would have claimed.
-        let chunk = (range.len() / (active * BUSY_PIECES_PER_THREAD)).max(min_len);
-        let mut state = init();
-        loop {
-            let piece = range.start..range.end.min(range.start.saturating_add(chunk));
-            range.start = piece.end;
-            state = fold(state, piece);
-            if range.len() <= min_len {
-                // Not worth a round any more.
-                if !range.is_empty() {
-                    state = fold(state, range);
+        let mid = middle(&range, leaf);
+        self.join(
+            || self.split_all(range.start..mid, leaf, init, fold, finish),
+            || self.split_all(mid..range.end, leaf, init, fold, finish),
+        );
+    }
+
+    /// Folds the start of `range` on this thread while another caller has
+    /// the pool. Returns a session as soon as the pool is free, or `None` if
+    /// it still is not after [`GUEST_WORKS_ALONE`] or once `range` is empty.
+    /// Either way `range` is what is left.
+    fn begin_or_start_alone<S>(
+        &self,
+        range: &mut Range<usize>,
+        leaf: usize,
+        init: &impl Fn() -> S,
+        fold: &impl Fn(S, Range<usize>) -> S,
+        finish: &impl Fn(S),
+    ) -> Option<Session<'_>> {
+        self.install(|| {
+            let started = Instant::now();
+            // Larger pieces than a worker would take: each one ends with a
+            // look at the lock that all callers share.
+            let piece = 2 * leaf;
+            let mut state = init();
+            let session = loop {
+                let piece = range.start..range.end.min(range.start + piece);
+                range.start = piece.end;
+                self.registry.counters(0).items(piece.len());
+                state = fold(state, piece);
+                if range.start == range.end {
+                    break None;
                 }
-                finish(state);
-                return None;
-            }
-            if let Some(session) = self.registry.try_begin(self) {
-                finish(state);
-                return Some((session, range));
-            }
+                let session = self.registry.try_begin(self);
+                if session.is_some() || started.elapsed() >= GUEST_WORKS_ALONE {
+                    break session;
+                }
+            };
+            finish(state);
+            session
+        })
+    }
+
+    /// Folds `range` as a guest: on this thread, shared with workers that
+    /// the call which has the pool leaves idle. At most `active` threads
+    /// take part.
+    fn split_as_guest<S, I, F, D>(
+        &self,
+        range: Range<usize>,
+        leaf: usize,
+        active: usize,
+        init: &I,
+        fold: &F,
+        finish: &D,
+    ) where
+        I: Fn() -> S + Sync,
+        F: Fn(S, Range<usize>) -> S + Sync,
+        D: Fn(S) + Sync,
+    {
+        if range.is_empty() {
+            return;
+        }
+        match self.registry.guest(self, active) {
+            Some(guest) => guest.run(|me| {
+                if range.len() / leaf < FEW_PIECES {
+                    self.split_all(range, leaf, init, fold, finish);
+                } else {
+                    self.split_nested(me, range, leaf, init, fold, finish);
+                }
+            }),
+            // More callers than the pool has room for: no thread is idle.
+            None => self.install(|| finish(fold(init(), range))),
         }
     }
 
-    /// [`split`](Self::split) for a call made by participant `me` from
-    /// inside a round: lazy binary splitting on top of nested `join`.
+    /// [`split_min`](Self::split_min) for a call made by the thread with
+    /// index `me` from inside a round or a guest's call: lazy binary
+    /// splitting on top of nested `join`.
     ///
     /// The range is folded front to back in `leaf`-sized pieces. Before each
     /// piece, if every job this thread offered earlier has been stolen (a
@@ -237,12 +309,11 @@ impl ThreadPool {
         F: Fn(S, Range<usize>) -> S + Sync,
         D: Fn(S) + Sync,
     {
-        let counters = self.registry.stats().of(me);
-        let stealing = self.registry.stealing();
+        let counters = self.registry.counters(me);
         let mut state = init();
         while !range.is_empty() {
-            if range.len() > leaf && !stealing.has_unstolen_jobs(me) {
-                let mid = range.start + range.len() / 2;
+            if range.len() > leaf && !self.registry.has_unstolen_jobs(me) {
+                let mid = middle(&range, leaf);
                 let back = mid..range.end;
                 // Whichever thread runs `back` looks up its own index.
                 self.join(
@@ -278,6 +349,13 @@ impl ThreadPool {
             .expect("nested jobs only run on threads of their own pool");
         self.split_nested(me, range, leaf, init, fold, finish);
     }
+}
+
+/// Where to cut `range`, which is longer than `leaf`, in two: about in the
+/// middle, and a multiple of `leaf` from its start, so that no piece but the
+/// last ends up shorter than `leaf`.
+fn middle(range: &Range<usize>, leaf: usize) -> usize {
+    range.start + range.len().div_ceil(leaf) / 2 * leaf
 }
 
 impl Drop for ThreadPool {
