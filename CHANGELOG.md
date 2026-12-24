@@ -22,6 +22,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Large parallel sorts are faster. On a 4-core VM, 10M random `u64` take
+  77 ms with `par_sort_unstable` (138 ms in 0.3.1) and 163 ms with
+  `par_sort` (246 ms in 0.3.1). The unstable sort now splits the data with
+  every thread instead of one, and the stable sort's merges run in
+  parallel, the last one included. Input that is already sorted, reversed
+  or full of equal items gains the most, up to 10 times.
 - `join` always runs its first closure on the calling thread. The second
   one runs on a worker, or on the calling thread if no worker is free.
 
