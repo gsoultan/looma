@@ -139,9 +139,9 @@ sequential loop in both libraries, because every item passes through a lock.
 | `par_sort` | 305 ms | 186 ms | **1.64x faster** |
 
 Other inputs and sizes, from a separate program that alternated between
-looma 0.3.1, this version and rayon (medians of 3 to 151 rounds):
+looma 0.3.1, looma 0.4.0 and rayon (medians of 3 to 151 rounds):
 
-| Input | sort | looma 0.3.1 | rayon | looma | looma vs rayon |
+| Input | sort | looma 0.3.1 | rayon | looma 0.4.0 | 0.4.0 vs rayon |
 |---|---|---:|---:|---:|---:|
 | random `u64`, 100k | unstable | 1.03 ms | 1.37 ms | 0.80 ms | **1.71x faster** |
 | | stable | 1.91 ms | 2.34 ms | 1.41 ms | **1.66x faster** |
@@ -243,7 +243,7 @@ Threads that call into one pool of 4 threads at the same time
 alternate between the versions; Rust 1.97). The long loop takes 42 ms on one
 thread.
 
-| Case | rayon | looma 0.3.1 | looma now |
+| Case | rayon | looma 0.3.1 | looma 0.4.0 |
 |---|---:|---:|---:|
 | long loop beside a `join` that holds two threads | 22.4 ms | 43.8 ms | 23.2 ms |
 | two long loops at once | 22.4 ms | 24.0 ms | 24.9 ms |
