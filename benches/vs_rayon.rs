@@ -576,7 +576,8 @@ fn combining_iterators(c: &mut Criterion) {
 
 type Sort = fn(&mut [u64]);
 
-/// Sorts of 10M random items, too large for the caches.
+/// Sorts of 10M items, too large for the caches: random, and sorted but for
+/// 1% of them swapped.
 fn large_sorts(c: &mut Criterion) {
     let mut group = c.benchmark_group("large_sort");
     group.sample_size(20);
@@ -584,23 +585,30 @@ fn large_sorts(c: &mut Criterion) {
         .map(|x| x.wrapping_add(1).wrapping_mul(0x2545_F491_4F6C_DD1D))
         .map(|x| (x ^ (x >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 7)
         .collect();
+    let mut nearly_sorted: Vec<u64> = (0..data.len() as u64).collect();
+    for pair in data[..data.len() / 50].chunks_exact(2) {
+        let [a, b] = [pair[0], pair[1]].map(|x| x % data.len() as u64);
+        nearly_sorted.swap(usize::try_from(a).unwrap(), usize::try_from(b).unwrap());
+    }
     let sorts: [(&str, Sort); 4] = [
         ("sort_unstable/rayon", |data| data.par_sort_unstable()),
         ("sort_unstable/looma", looma_iter::sort_unstable),
         ("sort/rayon", |data| data.par_sort()),
         ("sort/looma", looma_iter::sort),
     ];
-    for (name, sort) in sorts {
-        group.bench_function(BenchmarkId::new(name, data.len()), |b| {
-            b.iter_batched(
-                || data.clone(),
-                |mut data| {
-                    sort(&mut data);
-                    data
-                },
-                BatchSize::LargeInput,
-            );
-        });
+    for (input, data) in [("random", &data), ("nearly sorted", &nearly_sorted)] {
+        for (name, sort) in sorts {
+            group.bench_function(BenchmarkId::new(name, input), |b| {
+                b.iter_batched(
+                    || data.clone(),
+                    |mut data| {
+                        sort(&mut data);
+                        data
+                    },
+                    BatchSize::LargeInput,
+                );
+            });
+        }
     }
     group.finish();
 }

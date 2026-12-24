@@ -151,7 +151,7 @@ looma 0.3.1, looma 0.4.0 and rayon (medians of 3 to 151 rounds):
 | | stable | 32.4 ms | 4.65 ms | 4.44 ms | tie |
 | descending `u64`, 10M | unstable | 139 ms | 21.6 ms | 21.9 ms | tie |
 | | stable | 103 ms | 11.6 ms | 12.2 ms | tie |
-| sorted, then 1% swapped, 10M | unstable | 138 ms | 54.4 ms | 74.7 ms | 1.37x slower |
+| sorted, then 1% swapped, 10M | unstable | 138 ms | 54.4 ms | 74.7 ms | 1.37x slower (see below) |
 | | stable | 199 ms | 156 ms | 134 ms | **1.16x faster** |
 | 16 distinct `u64`, 10M | unstable | 90.3 ms | 46.1 ms | 34.0 ms | **1.35x faster** |
 | | stable | 187 ms | 212 ms | 84.6 ms | **2.5x faster** |
@@ -160,9 +160,25 @@ looma 0.3.1, looma 0.4.0 and rayon (medians of 3 to 151 rounds):
 | `String`, 1M | unstable | 75.1 ms | 53.4 ms | 40.9 ms | **1.31x faster** |
 | | stable | 155 ms | 109 ms | 103 ms | tie |
 
-rayon stays ahead on nearly sorted input with the unstable sort: its
-quicksort branches on each comparison, which the processor predicts well
+rayon 1.12 was ahead of 0.4.0 on nearly sorted input with the unstable sort:
+its quicksort branches on each comparison, which the processor predicts well
 there, while looma's avoids the branch, which pays off on random input.
+Since then looma recognizes such input, splits it with a branching partition
+and puts the items out of place back one by one. `par_sort_unstable` on 10M
+sorted `u64` after swapping random pairs, medians of 20 rounds that
+alternated between the three:
+
+| Pairs swapped | looma 0.4.0 | rayon | looma | looma vs rayon |
+|---|---:|---:|---:|---:|
+| 0.01% | 52.1 ms | 24.0 ms | 15.2 ms | **1.58x faster** |
+| 0.1% | 55.8 ms | 27.6 ms | 27.7 ms | tie |
+| 1% | 51.0 ms | 35.2 ms | 29.7 ms | **1.18x faster** |
+| 2% | 53.1 ms | 39.4 ms | 38.7 ms | tie |
+| 3% | 53.3 ms | 44.6 ms | 51.8 ms | 1.16x slower |
+| 5% | 54.2 ms | 50.8 ms | 54.2 ms | tie |
+
+From about 3% on, looma treats the input as random. Sorted input takes
+2.7 ms (rayon 6.4 ms) and reversed input 4.0 ms (rayon 11.2 ms).
 
 ### Large loops: what was tried
 

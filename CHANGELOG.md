@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `par_sort_unstable` is faster on nearly sorted input, the one common case
+  where rayon was clearly ahead. On a 4-core VM, 10M sorted `u64` of which
+  1% were swapped take 30 ms (51 ms in 0.4.0, rayon 35 ms), and 15 ms with
+  0.01% swapped (52 ms in 0.4.0, rayon 24 ms). Sorted and reversed input is
+  now checked and reversed in parallel, about 3 times as fast.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added
