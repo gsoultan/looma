@@ -90,6 +90,11 @@ fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64
         let needle_ok = data[data.len() / 3];
         data.par_sort_unstable();
         data.par_sort_unstable_by(|a, b| b.cmp(a));
+        // Nearly sorted, which is handled on its own.
+        for i in (0..data.len() / 2).step_by(1000) {
+            data.swap(i, i * 2);
+        }
+        data.par_sort_unstable();
         black_box(data.par_iter().min_by(Ord::cmp));
         let _ = black_box(
             data.par_iter()
