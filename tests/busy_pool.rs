@@ -161,6 +161,49 @@ fn idle_workers_run_a_second_callers_scope() {
 }
 
 #[test]
+fn idle_workers_run_a_second_callers_bridge() {
+    for pool in [pool(4), sleepy_pool(4)] {
+        for _ in 0..rounds(50) {
+            beside_a_join(&pool, || {
+                let together = Barrier::new(3);
+                pool.install(|| {
+                    (0..3).par_bridge().for_each(|_| {
+                        together.wait();
+                    });
+                });
+            });
+        }
+    }
+}
+
+/// `next` runs with the bridge locked and waits for other threads, which
+/// must not wait for the lock in turn.
+#[test]
+fn a_second_callers_bridge_may_run_in_parallel_inside() {
+    // Uneven pauses, so that threads run out of work and steal.
+    let pause = |i: usize| thread::sleep(Duration::from_micros(i as u64 % 3 * 20));
+    for pool in [pool(4), sleepy_pool(4)] {
+        for _ in 0..rounds(50) {
+            let one_bridge = || {
+                (0..12usize)
+                    .inspect(|_| (0..6usize).into_par_iter().for_each(pause))
+                    .par_bridge()
+                    .map(|x| {
+                        (0..6usize).into_par_iter().for_each(pause);
+                        x
+                    })
+                    .sum::<usize>()
+            };
+            // Several at once, so that a thread waiting in one steals others.
+            let sum: usize = beside_a_join(&pool, || {
+                pool.install(|| (0..3usize).into_par_iter().map(|_| one_bridge()).sum())
+            });
+            assert_eq!(sum, 3 * 66);
+        }
+    }
+}
+
+#[test]
 fn a_call_returns_while_its_workers_still_help_a_guest() {
     for pool in [pool(4), sleepy_pool(4)] {
         for _ in 0..rounds(50) {

@@ -25,8 +25,8 @@ let first_big = data.par_iter().position_first(|&x| x > 900_000);
 
 | | Supported |
 |---|---|
-| Sources | `par_iter()` and `par_iter_mut()` on slices, `Vec` and arrays; `into_par_iter()` on `Vec<T>`, on `&`/`&mut` slices, vectors and arrays, and on integer ranges (`a..b` and `a..=b`, `u8` to `u128`, `i8` to `i128`, `usize`, `isize`); `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_windows` |
-| Adapters | `map`, `filter`, `filter_map`, `copied`, `cloned`, `enumerate`, `zip`, `take`, `skip`, `step_by`, `map_init`, `fold`, `with_min_len` |
+| Sources | `par_iter()` and `par_iter_mut()` on slices, `Vec` and arrays; `into_par_iter()` on `Vec<T>`, on `&`/`&mut` slices, vectors and arrays, and on integer ranges (`a..b` and `a..=b`, `u8` to `u128`, `i8` to `i128`, `usize`, `isize`); `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_windows`; `par_bridge()` on any `Iterator + Send` |
+| Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `copied`, `cloned`, `enumerate`, `zip`, `chain`, `rev`, `take`, `skip`, `step_by`, `map_init`, `fold`, `with_min_len` |
 | Consumers | `for_each`, `for_each_init`, `reduce(identity, op)`, `sum`, `product`, `count`, `min`, `max`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `collect`, `collect_into_vec`, `par_extend`, `unzip`, `partition` |
 | Fallible | `try_for_each`, `try_reduce`, `collect::<Result<_, _>>()`, `collect::<Option<_>>()` |
 | Early exit | `find_any`, `find_first`, `find_map_any`, `find_map_first`, `any`, `all`, `position_any`, `position_first` |
@@ -34,17 +34,17 @@ let first_big = data.par_iter().position_first(|&x| x > 900_000);
 | Sorting | `par_sort`, `par_sort_by`, `par_sort_by_key`, `par_sort_unstable`, `par_sort_unstable_by`, `par_sort_unstable_by_key` |
 | Other | `join`, `scope` / `Scope::spawn`, `current_num_threads`, `ThreadPool::install`, `ThreadPoolBuilder::num_threads` / `stack_size` / `thread_name` / `start_handler` / `exit_handler` / `build` / `build_global` |
 
-`enumerate`, `zip`, `collect_into_vec` and the `position_*` searches need
-an iterator that knows the index of every item, exactly as in rayon: use
-them before `filter` or `filter_map`, not after.
+`enumerate`, `zip`, `rev`, `collect_into_vec` and the `position_*` searches
+need an iterator that knows the index of every item, exactly as in rayon:
+use them before `filter`, `filter_map` or `flat_map`, not after.
 
 ## 3. What is different
 
 * **Only the calls that build something allocate.** `collect`,
   `par_extend`, `unzip`, `partition`, the stable `par_sort` and `scope`
   allocate; every other consumer makes no heap allocation. `collect::<Vec<_>>()` allocates the result once when
-  the length is known up front (no `filter` or `filter_map` in the chain);
-  after a filter it also allocates one temporary buffer per thread. To
+  the length is known up front (no `filter`, `filter_map` or `flat_map` in
+  the chain); after one of those it also allocates one temporary buffer per thread. To
   reuse a buffer, call `collect_into_vec(&mut vec)`.
 * **`reduce` and `sum` combine pieces in the order threads finish.** The
   operation must be associative and commutative. Integer results are
@@ -56,6 +56,13 @@ them before `filter` or `filter_map`, not after.
   type must be `Send`.
 * **`skip(n)` drops the first `n` items when it is called**, not when the
   chain runs, because their pieces are handed out up front.
+* **`flat_map` splits the outer iterator only.** Everything one outer item
+  expands to is processed on one thread, where rayon can split the inner
+  iterators too. For a few outer items that expand to very many, make the
+  parallel call inside the closure: `outer.map(|x| inner(x).sum::<u64>()).sum()`.
+* **`par_bridge` hands out one ticket per thread.** As in rayon, threads
+  take turns pulling one item at a time and the order is lost. When it is
+  chained with a much longer iterator, one thread may get all of its items.
 * **The first caller has priority.** A call from another thread while the
   pool is busy runs on that thread, and pool threads join it only when they
   run out of work in the first call. rayon mixes the work of all callers.
@@ -69,11 +76,9 @@ them before `filter` or `filter_map`, not after.
 
 | rayon | looma |
 |---|---|
-| `flat_map`, `flatten` | Nest a loop: `outer.par_iter().for_each(\|x\| for y in inner(x) { .. })`, or reduce per outer item with `map(..).sum()` |
-| `chain` | Two calls, or `looma::join` over the two halves |
-| `rev` | Index from the end: `(0..n).into_par_iter().map(\|i\| data[n - 1 - i])` |
-| `par_bridge` | Collect the sequential iterator into a `Vec` first |
-| `par_iter` on `HashMap`, `BTreeMap`, `VecDeque`, `Option` | Collect keys or references into a `Vec` first |
+| `flatten`, `flatten_iter` | `flat_map(\|x\| x)`, `flat_map_iter(\|x\| x)` |
+| `flat_map` with a closure that returns an array or `Option` | `flat_map_iter` |
+| `par_iter` on `HashMap`, `BTreeMap`, `VecDeque`, `Option` | Collect keys or references into a `Vec` first, or `map.iter().par_bridge()` when the work per item is large |
 | `with_max_len` | `par_chunks(n)` caps the size of each piece |
 | `rayon::spawn` (detached) | `scope` and spawn inside it; looma has no fire-and-forget tasks |
 | `ThreadPoolBuilder::panic_handler` | Panics propagate to the caller; catch them there |

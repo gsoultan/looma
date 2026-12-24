@@ -5,7 +5,7 @@
 
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
-use core::ops::Range;
+use core::ops::{Range, RangeInclusive};
 use core::ptr::NonNull;
 use core::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -295,11 +295,23 @@ impl<'a, T: Sync> ParallelIterator for Iter<'a, T> {
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a T> {
         self.slice[range].iter()
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = &'a T> {
+        self.slice.iter()
+    }
 }
 
-impl<T: Sync> IndexedParallelIterator for Iter<'_, T> {
+impl<'a, T: Sync> IndexedParallelIterator for Iter<'a, T> {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.slice = &self.slice[..len.min(self.slice.len())];
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.slice = &self.slice[n.min(self.slice.len())..];
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a T> {
+        self.slice[range].iter().rev()
     }
 }
 
@@ -355,6 +367,21 @@ impl<'a, T> RawSliceMut<'a, T> {
         }
     }
 
+    /// Cuts the first `n` items off, or all of them if there are fewer.
+    fn advance(&mut self, n: usize) {
+        let n = n.min(self.len);
+        // SAFETY: `n <= len`, so this stays within the borrowed slice.
+        self.ptr = unsafe { self.ptr.add(n) };
+        self.len -= n;
+    }
+
+    /// The whole slice.
+    fn into_slice(self) -> &'a mut [T] {
+        // SAFETY: in bounds. No part was handed out before: iterators call
+        // this only from `into_seq`, which counts as requesting every item.
+        unsafe { self.part(0..self.len) }
+    }
+
     /// The part of the slice at `range`.
     ///
     /// # Safety
@@ -391,11 +418,28 @@ impl<'a, T: Send> ParallelIterator for IterMut<'a, T> {
         // bounds, so the ranges are in bounds and disjoint.
         unsafe { self.slice.part(range) }.iter_mut()
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = &'a mut T> {
+        self.slice.into_slice().iter_mut()
+    }
 }
 
-impl<T: Send> IndexedParallelIterator for IterMut<'_, T> {
+impl<'a, T: Send> IndexedParallelIterator for IterMut<'a, T> {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.slice.len = len.min(self.slice.len);
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.slice.advance(n);
+    }
+
+    unsafe fn piece_rev(
+        &self,
+        _: Internal,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = &'a mut T> {
+        // SAFETY: as in `piece`.
+        unsafe { self.slice.part(range) }.iter_mut().rev()
     }
 }
 
@@ -466,11 +510,26 @@ impl<'a, T: Sync> ParallelIterator for Chunks<'a, T> {
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a [T]> {
         self.slice[chunk_items(&range, self.chunk_size, self.slice.len())].chunks(self.chunk_size)
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = &'a [T]> {
+        self.slice.chunks(self.chunk_size)
+    }
 }
 
-impl<T: Sync> IndexedParallelIterator for Chunks<'_, T> {
+impl<'a, T: Sync> IndexedParallelIterator for Chunks<'a, T> {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.slice = &self.slice[chunk_items(&(0..len), self.chunk_size, self.slice.len())];
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        let cut = chunk_items(&(0..n), self.chunk_size, self.slice.len()).end;
+        self.slice = &self.slice[cut..];
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a [T]> {
+        self.slice[chunk_items(&range, self.chunk_size, self.slice.len())]
+            .chunks(self.chunk_size)
+            .rev()
     }
 }
 
@@ -492,16 +551,10 @@ impl<T> Clone for Windows<'_, T> {
     }
 }
 
-impl<'a, T: Sync> ParallelIterator for Windows<'a, T> {
-    type Item = &'a [T];
-    const EXACT: bool = true;
-
-    fn base_len(&self, _: Internal) -> usize {
-        (self.slice.len() + 1).saturating_sub(self.size)
-    }
-
-    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a [T]> {
-        // Windows `range` cover items `range.start..range.end + size - 1`.
+impl<'a, T> Windows<'a, T> {
+    /// The windows at `range`, which must be within the iterator's length.
+    fn windows(&self, range: Range<usize>) -> slice::Windows<'a, T> {
+        // They cover items `range.start..range.end + size - 1`.
         let items = if range.is_empty() {
             &self.slice[..0]
         } else {
@@ -511,11 +564,36 @@ impl<'a, T: Sync> ParallelIterator for Windows<'a, T> {
     }
 }
 
-impl<T: Sync> IndexedParallelIterator for Windows<'_, T> {
+impl<'a, T: Sync> ParallelIterator for Windows<'a, T> {
+    type Item = &'a [T];
+    const EXACT: bool = true;
+
+    fn base_len(&self, _: Internal) -> usize {
+        (self.slice.len() + 1).saturating_sub(self.size)
+    }
+
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a [T]> {
+        self.windows(range)
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = &'a [T]> {
+        self.slice.windows(self.size)
+    }
+}
+
+impl<'a, T: Sync> IndexedParallelIterator for Windows<'a, T> {
     fn truncate(&mut self, _: Internal, len: usize) {
         if len < self.base_len(Internal) {
             self.slice = &self.slice[..len + self.size - 1];
         }
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.slice = &self.slice[n.min(self.base_len(Internal))..];
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = &'a [T]> {
+        self.windows(range).rev()
     }
 }
 
@@ -543,11 +621,32 @@ impl<'a, T: Send> ParallelIterator for ChunksMut<'a, T> {
         // inside the slice.
         unsafe { self.slice.part(items) }.chunks_mut(self.chunk_size)
     }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = &'a mut [T]> {
+        self.slice.into_slice().chunks_mut(self.chunk_size)
+    }
 }
 
-impl<T: Send> IndexedParallelIterator for ChunksMut<'_, T> {
+impl<'a, T: Send> IndexedParallelIterator for ChunksMut<'a, T> {
     fn truncate(&mut self, _: Internal, len: usize) {
         self.slice.len = chunk_items(&(0..len), self.chunk_size, self.slice.len).end;
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        self.slice
+            .advance(chunk_items(&(0..n), self.chunk_size, self.slice.len).end);
+    }
+
+    unsafe fn piece_rev(
+        &self,
+        _: Internal,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = &'a mut [T]> {
+        let items = chunk_items(&range, self.chunk_size, self.slice.len);
+        // SAFETY: as in `piece`.
+        unsafe { self.slice.part(items) }
+            .chunks_mut(self.chunk_size)
+            .rev()
     }
 }
 
@@ -558,9 +657,11 @@ impl<T: Send> IndexedParallelIterator for ChunksMut<'_, T> {
 /// panics, the items not yet processed are leaked rather than dropped.
 #[must_use = "parallel iterators do nothing until a consumer is called"]
 pub struct IntoIter<T> {
-    /// The vector's buffer. Its first `len` slots held initialized items
-    /// when the iterator was created.
+    /// The vector's buffer.
     ptr: NonNull<T>,
+    /// The items are in the `len` slots from `start` on: these were
+    /// initialized when the iterator was created.
+    start: usize,
     len: usize,
     capacity: usize,
     /// Set once any item may have been moved out, after which the items
@@ -583,6 +684,24 @@ impl<T> core::fmt::Debug for IntoIter<T> {
     }
 }
 
+impl<T> IntoIter<T> {
+    /// Moves out the items at `range`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`ParallelIterator::piece`].
+    unsafe fn moved(&self, range: Range<usize>) -> Moved<'_, T> {
+        debug_assert!(range.start <= range.end && range.end <= self.len);
+        // Relaxed: only read with exclusive access.
+        self.started.store(true, Ordering::Relaxed);
+        Moved {
+            ptr: self.ptr,
+            range: self.start + range.start..self.start + range.end,
+            _owner: PhantomData,
+        }
+    }
+}
+
 impl<T: Send> ParallelIterator for IntoIter<T> {
     type Item = T;
     const EXACT: bool = true;
@@ -592,46 +711,102 @@ impl<T: Send> ParallelIterator for IntoIter<T> {
     }
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
-        debug_assert!(range.start <= range.end && range.end <= self.len);
-        // Relaxed: only read by `drop`, which has exclusive access.
-        self.started.store(true, Ordering::Relaxed);
-        Moved {
-            ptr: self.ptr,
-            range,
-            _owner: PhantomData,
+        // SAFETY: forwarded from our caller.
+        unsafe { self.moved(range) }
+    }
+
+    fn into_seq(mut self, _: Internal) -> impl Iterator<Item = T> {
+        if *self.started.get_mut() {
+            // Some items are gone already (never the case, see `piece`).
+            self.len = 0;
         }
+        Owned { items: self }
     }
 }
 
 impl<T: Send> IndexedParallelIterator for IntoIter<T> {
     fn truncate(&mut self, _: Internal, len: usize) {
-        if len >= self.len {
-            return;
+        if len < self.len {
+            let surplus = self.start + len..self.start + self.len;
+            // Shrink first, so that a panicking destructor cannot lead to a
+            // second drop of the same items.
+            self.len = len;
+            // SAFETY: nothing has been moved out yet (this needs
+            // `&mut self`, and consumers take the iterator by value), so
+            // these slots hold initialized items that are not ours any more.
+            unsafe { drop_slots(self.ptr, surplus) };
         }
-        let surplus = self.len - len;
-        // Shrink first, so that a panicking destructor cannot lead to a
-        // second drop of the same items.
-        self.len = len;
-        // SAFETY: nothing has been moved out yet (this needs `&mut self`,
-        // and consumers take the iterator by value), so slots `len..` hold
-        // initialized items that nothing else will touch.
-        unsafe {
-            core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
-                self.ptr.as_ptr().add(len),
-                surplus,
-            ));
-        }
+    }
+
+    fn advance(&mut self, _: Internal, n: usize) {
+        let n = n.min(self.len);
+        let cut = self.start..self.start + n;
+        self.start += n;
+        self.len -= n;
+        // SAFETY: as in `truncate`.
+        unsafe { drop_slots(self.ptr, cut) };
+    }
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.moved(range) }.rev()
+    }
+}
+
+/// Drops the items in slots `range` of the buffer at `ptr`.
+///
+/// # Safety
+///
+/// The slots must be in bounds and initialized, and nothing may use the
+/// items in them afterwards.
+unsafe fn drop_slots<T>(ptr: NonNull<T>, range: Range<usize>) {
+    // SAFETY: per the contract.
+    unsafe {
+        core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
+            ptr.as_ptr().add(range.start),
+            range.len(),
+        ));
     }
 }
 
 impl<T> Drop for IntoIter<T> {
     fn drop(&mut self) {
+        // SAFETY: `ptr` and `capacity` come from a `Vec<T>` that was not
+        // dropped. Its items are dropped below, before this frees it.
+        let _buffer = unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), 0, self.capacity) };
         // If a consumer started, every item was either moved out, dropped
         // by `Moved`, or (after a panic) leaked: only the buffer is left.
-        let len = if *self.started.get_mut() { 0 } else { self.len };
-        // SAFETY: `ptr` and `capacity` come from a `Vec<T>` that was not
-        // dropped, and the first `len` slots are initialized (see above).
-        drop(unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), len, self.capacity) });
+        if !*self.started.get_mut() {
+            // SAFETY: nothing was moved out, so these are initialized, and
+            // `self` is going away.
+            unsafe { drop_slots(self.ptr, self.start..self.start + self.len) };
+        }
+    }
+}
+
+/// Moves the items out of an [`IntoIter`] on one thread. The ones it did
+/// not reach are dropped along with `items`.
+struct Owned<T> {
+    items: IntoIter<T>,
+}
+
+impl<T> Iterator for Owned<T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        let items = &mut self.items;
+        items.len = items.len.checked_sub(1)?;
+        let slot = items.start;
+        items.start += 1;
+        // SAFETY: the slot was the first of the initialized ones, and was
+        // given up above, so its item is read exactly once.
+        Some(unsafe { items.ptr.as_ptr().add(slot).read() })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.items.len, Some(self.items.len))
     }
 }
 
@@ -642,6 +817,7 @@ impl<T: Send> IntoParallelIterator for Vec<T> {
     fn into_par_iter(self) -> IntoIter<T> {
         let mut vec = ManuallyDrop::new(self);
         IntoIter {
+            start: 0,
             len: vec.len(),
             capacity: vec.capacity(),
             // SAFETY: a `Vec`'s pointer is never null.
@@ -651,7 +827,7 @@ impl<T: Send> IntoParallelIterator for Vec<T> {
     }
 }
 
-/// Moves the items in `range` out of an [`IntoIter`]'s buffer, dropping
+/// Moves the items in slots `range` out of an [`IntoIter`]'s buffer, dropping
 /// the ones it did not yield when it is dropped itself.
 struct Moved<'a, T> {
     ptr: NonNull<T>,
@@ -677,6 +853,15 @@ impl<T> Iterator for Moved<'_, T> {
     }
 }
 
+impl<T> DoubleEndedIterator for Moved<'_, T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        let index = self.range.next_back()?;
+        // SAFETY: as in `next`.
+        Some(unsafe { self.ptr.as_ptr().add(index).read() })
+    }
+}
+
 impl<T> ExactSizeIterator for Moved<'_, T> {}
 
 impl<T> Drop for Moved<'_, T> {
@@ -685,12 +870,7 @@ impl<T> Drop for Moved<'_, T> {
         // SAFETY: the slots in `rest` are in bounds, still initialized and
         // owned by this iterator alone. `range` was emptied first, so a
         // panicking destructor cannot cause a second drop.
-        unsafe {
-            core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
-                self.ptr.as_ptr().add(rest.start),
-                rest.len(),
-            ));
-        }
+        unsafe { drop_slots(self.ptr, rest) };
     }
 }
 
@@ -704,18 +884,12 @@ pub struct RangeIter<T> {
 
 macro_rules! range_iter {
     ($($int:ty),*) => {$(
-        impl ParallelIterator for RangeIter<$int> {
-            type Item = $int;
-            const EXACT: bool = true;
-
-            fn base_len(&self, _: Internal) -> usize {
-                self.len
-            }
-
+        impl RangeIter<$int> {
+            /// The integers at `range`, which must be within `0..self.len`.
             // The offsets are below `len`, which was computed from a range
             // of this integer type, so the casts and additions are exact.
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_lossless)]
-            unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = $int> {
+            fn integers(&self, range: &Range<usize>) -> RangeInclusive<$int> {
                 // Inclusive, because an inclusive range that ends at the
                 // type's maximum has no exclusive end.
                 if range.is_empty() {
@@ -728,9 +902,39 @@ macro_rules! range_iter {
             }
         }
 
+        impl ParallelIterator for RangeIter<$int> {
+            type Item = $int;
+            const EXACT: bool = true;
+
+            fn base_len(&self, _: Internal) -> usize {
+                self.len
+            }
+
+            unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = $int> {
+                self.integers(&range)
+            }
+
+            fn into_seq(self, _: Internal) -> impl Iterator<Item = $int> {
+                self.integers(&(0..self.len))
+            }
+        }
+
         impl IndexedParallelIterator for RangeIter<$int> {
             fn truncate(&mut self, _: Internal, len: usize) {
                 self.len = len.min(self.len);
+            }
+
+            // Exact as in `integers`, except that cutting off a range that
+            // ends at the type's maximum wraps; no item is left then.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_lossless)]
+            fn advance(&mut self, _: Internal, n: usize) {
+                let n = n.min(self.len);
+                self.start = self.start.wrapping_add(n as $int);
+                self.len -= n;
+            }
+
+            unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = $int> {
+                self.integers(&range).rev()
             }
         }
 
@@ -752,7 +956,7 @@ macro_rules! range_iter {
             }
         }
 
-        impl IntoParallelIterator for core::ops::RangeInclusive<$int> {
+        impl IntoParallelIterator for RangeInclusive<$int> {
             type Iter = RangeIter<$int>;
             type Item = $int;
 

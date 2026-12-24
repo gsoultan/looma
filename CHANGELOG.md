@@ -19,9 +19,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from 44 ms to 23 ms (rayon: 22 ms).
 - `examples/contention.rs` compares looma and rayon when several threads
   call into one pool.
+- Adapters `flat_map`, `flat_map_iter`, `chain` and `rev`, and
+  `par_bridge` (trait `ParallelBridge`, in the prelude), which makes a
+  parallel iterator from any sequential one. They work as in rayon, except
+  that `flat_map` splits only the outer iterator between threads.
 
 ### Changed
 
+- The `Skip` adapter no longer needs `IndexedParallelIterator` in its type's
+  bounds.
 - Large parallel sorts are faster. On a 4-core VM, 10M random `u64` take
   77 ms with `par_sort_unstable` (138 ms in 0.3.1) and 163 ms with
   `par_sort` (246 ms in 0.3.1). The unstable sort now splits the data with
