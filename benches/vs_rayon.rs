@@ -574,6 +574,37 @@ fn combining_iterators(c: &mut Criterion) {
     group.finish();
 }
 
+type Sort = fn(&mut [u64]);
+
+/// Sorts of 10M random items, too large for the caches.
+fn large_sorts(c: &mut Criterion) {
+    let mut group = c.benchmark_group("large_sort");
+    group.sample_size(20);
+    let data: Vec<u64> = (0..10_000_000u64)
+        .map(|x| x.wrapping_add(1).wrapping_mul(0x2545_F491_4F6C_DD1D))
+        .map(|x| (x ^ (x >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 7)
+        .collect();
+    let sorts: [(&str, Sort); 4] = [
+        ("sort_unstable/rayon", |data| data.par_sort_unstable()),
+        ("sort_unstable/looma", looma_iter::sort_unstable),
+        ("sort/rayon", |data| data.par_sort()),
+        ("sort/looma", looma_iter::sort),
+    ];
+    for (name, sort) in sorts {
+        group.bench_function(BenchmarkId::new(name, data.len()), |b| {
+            b.iter_batched(
+                || data.clone(),
+                |mut data| {
+                    sort(&mut data);
+                    data
+                },
+                BatchSize::LargeInput,
+            );
+        });
+    }
+    group.finish();
+}
+
 /// Several threads each submit their own loop to the same global pool at
 /// once. Before 0.3, looma ran these one after another.
 fn concurrent_submitters(c: &mut Criterion) {
@@ -622,6 +653,7 @@ criterion_group!(
     iterators,
     more_iterators,
     combining_iterators,
+    large_sorts,
     concurrent_submitters
 );
 criterion_main!(benches);

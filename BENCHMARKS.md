@@ -129,6 +129,41 @@ when they are short; its docs recommend `flat_map_iter` for those. looma
 never splits them. With trivial items, `par_bridge` is slower than a
 sequential loop in both libraries, because every item passes through a lock.
 
+### Sorts
+
+`cargo bench --bench vs_rayon -- large_sort`, 10M random `u64`, median:
+
+| Benchmark | rayon | looma | looma vs rayon |
+|---|---:|---:|---:|
+| `par_sort_unstable` | 127 ms | 83.2 ms | **1.52x faster** |
+| `par_sort` | 305 ms | 186 ms | **1.64x faster** |
+
+Other inputs and sizes, from a separate program that alternated between
+looma 0.3.1, this version and rayon (medians of 3 to 151 rounds):
+
+| Input | sort | looma 0.3.1 | rayon | looma | looma vs rayon |
+|---|---|---:|---:|---:|---:|
+| random `u64`, 100k | unstable | 1.03 ms | 1.37 ms | 0.80 ms | **1.71x faster** |
+| | stable | 1.91 ms | 2.34 ms | 1.41 ms | **1.66x faster** |
+| random `u64`, 1M | unstable | 10.1 ms | 10.9 ms | 6.99 ms | **1.57x faster** |
+| | stable | 20.2 ms | 24.3 ms | 14.3 ms | **1.70x faster** |
+| ascending `u64`, 10M | unstable | 122 ms | 13.4 ms | 12.1 ms | tie |
+| | stable | 32.4 ms | 4.65 ms | 4.44 ms | tie |
+| descending `u64`, 10M | unstable | 139 ms | 21.6 ms | 21.9 ms | tie |
+| | stable | 103 ms | 11.6 ms | 12.2 ms | tie |
+| sorted, then 1% swapped, 10M | unstable | 138 ms | 54.4 ms | 74.7 ms | 1.37x slower |
+| | stable | 199 ms | 156 ms | 134 ms | **1.16x faster** |
+| 16 distinct `u64`, 10M | unstable | 90.3 ms | 46.1 ms | 34.0 ms | **1.35x faster** |
+| | stable | 187 ms | 212 ms | 84.6 ms | **2.5x faster** |
+| 64-byte items, 2M | unstable | 127 ms | 72.3 ms | 62.2 ms | **1.16x faster** |
+| | stable | 190 ms | 114 ms | 121 ms | 6% slower (up to 26% in other runs) |
+| `String`, 1M | unstable | 75.1 ms | 53.4 ms | 40.9 ms | **1.31x faster** |
+| | stable | 155 ms | 109 ms | 103 ms | tie |
+
+rayon stays ahead on nearly sorted input with the unstable sort: its
+quicksort branches on each comparison, which the processor predicts well
+there, while looma's avoids the branch, which pays off on random input.
+
 ### Large loops: what was tried
 
 For 0.2.0 the piece size of large loops was varied from 1 to 2,048 pieces
