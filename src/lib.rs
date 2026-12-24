@@ -170,6 +170,16 @@
 //! and a call on a *different* pool than the one running the enclosing
 //! closure.
 //!
+//! ## Several callers
+//!
+//! Any number of threads may call into the same pool. The first one gets
+//! the pool. A thread that calls while the pool is busy does not wait: it
+//! runs its call on its own thread, and pool threads that run out of work in
+//! the first call, or sit between two calls, join it through work stealing.
+//! The first caller has priority: its call never waits for a thread that is
+//! helping somebody else. Only [`broadcast`] waits, because it must run on
+//! every thread.
+//!
 //! ## More than rayon offers
 //!
 //! * [`map_reduce_deterministic`] and [`fold_reduce_deterministic`] give

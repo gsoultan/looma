@@ -42,6 +42,13 @@ impl EpochSignal {
         // Pairs with the fence in `wait_unless`: either the sleeper sees our
         // state change, or we see its registration and bump the epoch.
         fence(Ordering::SeqCst);
+        self.notify_sleepers_after_fence();
+    }
+
+    /// [`notify_sleepers`](Self::notify_sleepers) for a caller that issued
+    /// a `SeqCst` fence itself after its state change, to notify several
+    /// signals with one fence.
+    pub(crate) fn notify_sleepers_after_fence(&self) {
         if self.sleepers.load(Ordering::SeqCst) != 0 {
             self.epoch.fetch_add(1, Ordering::SeqCst);
             futex::wake_all(&self.epoch);
@@ -60,24 +67,40 @@ impl EpochSignal {
         self.sleepers.fetch_sub(1, Ordering::Release);
     }
 
-    /// Blocks until the epoch differs from `seen`, and returns the new epoch.
-    pub(crate) fn wait_for_change(&self, seen: u32, spin: SpinPolicy) -> u32 {
-        let changed = || self.epoch.load(Ordering::Acquire) != seen;
+    /// The current epoch. Part of the handshake with [`advance`](Self::advance)
+    /// for a thread that announces itself with a `SeqCst` update before this
+    /// load, to a producer that looks for it with a `SeqCst` load afterwards.
+    pub(crate) fn epoch(&self) -> u32 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Blocks until the epoch differs from `seen` or `ready()` holds, and
+    /// returns the current epoch.
+    ///
+    /// Whoever makes `ready()` true must then call
+    /// [`notify_sleepers`](Self::notify_sleepers).
+    pub(crate) fn wait_for_change(
+        &self,
+        seen: u32,
+        spin: SpinPolicy,
+        ready: impl Fn() -> bool,
+    ) -> u32 {
+        let changed = || self.epoch.load(Ordering::Acquire) != seen || ready();
         if spin.spin_until(changed) {
             return self.epoch.load(Ordering::Acquire);
         }
         loop {
             self.sleepers.fetch_add(1, Ordering::SeqCst);
-            seq_cst_fence_for_loom();
-            if self.epoch.load(Ordering::SeqCst) == seen {
+            // Pairs with the fence in `notify_sleepers`, for `ready`.
+            fence(Ordering::SeqCst);
+            if self.epoch.load(Ordering::SeqCst) == seen && !ready() {
                 // Returns at once if the epoch moved after the check above;
                 // the kernel compares the value atomically with going to sleep.
                 futex::wait(&self.epoch, seen);
             }
             self.sleepers.fetch_sub(1, Ordering::Relaxed);
-            let now = self.epoch.load(Ordering::Acquire);
-            if now != seen {
-                return now;
+            if changed() {
+                return self.epoch.load(Ordering::Acquire);
             }
             // Spurious wake-up: go back to sleep.
         }
@@ -101,7 +124,7 @@ mod tests {
         let signal = Arc::new(EpochSignal::default());
         let waiter = {
             let signal = Arc::clone(&signal);
-            thread::spawn(move || signal.wait_for_change(0, NO_SPIN))
+            thread::spawn(move || signal.wait_for_change(0, NO_SPIN, || false))
         };
         thread::sleep(std::time::Duration::from_millis(20));
         signal.advance();
@@ -112,7 +135,7 @@ mod tests {
     fn returns_immediately_when_already_changed() {
         let signal = EpochSignal::default();
         signal.advance();
-        assert_eq!(signal.wait_for_change(0, NO_SPIN), 1);
+        assert_eq!(signal.wait_for_change(0, NO_SPIN, || false), 1);
     }
 }
 
@@ -140,7 +163,7 @@ mod loom_tests {
             let signal = Arc::new(EpochSignal::default());
             let worker = {
                 let signal = Arc::clone(&signal);
-                thread::spawn(move || signal.wait_for_change(0, NO_SPIN))
+                thread::spawn(move || signal.wait_for_change(0, NO_SPIN, || false))
             };
             signal.advance();
             assert_eq!(worker.join().unwrap(), 1);
@@ -154,7 +177,7 @@ mod loom_tests {
             let signal = Arc::new(EpochSignal::default());
             let spawn = || {
                 let signal = Arc::clone(&signal);
-                thread::spawn(move || signal.wait_for_change(0, NO_SPIN))
+                thread::spawn(move || signal.wait_for_change(0, NO_SPIN, || false))
             };
             let (a, b) = (spawn(), spawn());
             signal.advance();

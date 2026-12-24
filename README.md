@@ -25,8 +25,8 @@ call than a general work-stealing scheduler.
   and core-pinning calls are declared in the crate itself.
 * **Nested parallelism.** Loops, reductions and `join` can be called from
   inside each other and share the pool through work stealing.
-* **Concurrent callers.** Threads that call into a busy pool work on their
-  own call instead of waiting for the pool.
+* **Concurrent callers.** A thread that calls into a busy pool starts on its
+  own call at once, helped by the threads the other call leaves idle.
 * **Deterministic reductions.** Bit-identical results for any thread
   count, even for floating-point sums.
 * **Thread budgets.** Cap the threads a region of code may use, without a
@@ -341,6 +341,10 @@ src/
 │   ├── affinity.rs   core pinning OS calls (`affinity` feature)
 │   ├── numa.rs       NUMA topology from sysfs (`affinity` feature)
 │   ├── registry.rs   shared state, worker loop, submission sessions
+│   ├── round_end.rs  end of a round: help others, then count down
+│   ├── attendance.rs  which workers are asleep or away, so rounds skip them
+│   ├── guests.rs     callers that find the pool busy, and their deques
+│   ├── guest_call.rs  running such a call, and workers helping with it
 │   ├── job.rs        type-erased stack job reference
 │   ├── stack_job.rs  stealable stack job for nested calls
 │   ├── stealing.rs   per-thread deques, help loop, nested join
@@ -371,15 +375,18 @@ src/
 * **Compute only.** looma is for CPU-bound work. It has no async support
   and closures should not block on I/O: a blocked thread holds up the
   whole parallel call.
-* **One round at a time per pool.** When another thread's call already
-  occupies the pool, a new top-level call does not wait: it works through
-  its range on its own thread and moves the rest onto the pool as soon as
-  the pool is free. Calls nested inside a parallel closure share the pool
-  through work stealing. `broadcast` does wait for the pool.
+* **The first caller has priority.** When another thread's call already
+  occupies the pool, a new top-level call does not wait: it runs on its own
+  thread, and pool threads join it when they run out of work in the first
+  call. Two exceptions: `broadcast` waits for the pool and for every
+  thread of it, and once a pool has more waiting callers than places for
+  them (two per thread, at least 16), the rest run on their own thread
+  alone.
 * **A nested `broadcast`, or a call on a different pool** than the one
   running the enclosing closure, runs on the current thread.
 * **`scope` allocates.** Each spawned task is boxed, and threads waiting
-  for a long task sleep rather than steal other work.
+  for a long task sleep rather than steal other work. That includes pool
+  threads that joined another caller's scope: they stay until it ends.
 * **`reduce` must be associative and commutative**, because pieces are
   combined in whatever order threads finish. The deterministic variants
   only need associativity.
@@ -431,6 +438,9 @@ feature).
   macOS and Windows.
 * `tests/nested_loops.rs`: loops and reductions inside other parallel
   calls, including thread spread, budgets and panics.
+* `tests/busy_pool.rs`: calls from several threads at once: that idle
+  threads help, that the first caller never waits for that help, budgets,
+  panics and lost wake-ups.
 * `tests/par_iter.rs`: parallel iterators against their sequential
   equivalents, early exit, cancellation, pool selection, and that owned
   items are dropped exactly once on every path.
@@ -446,11 +456,13 @@ feature).
   round-robin nodes; see [BENCHMARKS.md](BENCHMARKS.md#scaling-and-numa).
 * `cargo run --release --example scaling`: speedup over one thread for
   each workload, for looma and rayon, at 1, 2, 4, ... threads.
+* `cargo run --release --example contention`: several threads calling into
+  one pool, for looma and rayon.
 * `cargo +nightly miri test --all-features --lib --test correctness
   --test panics --test nested_join --test nested_loops --test features
-  --test par_iter --test properties --test scope --test sleep_release`:
-  checks the unsafe code (stack jobs, stolen jobs, disjoint sub-slices,
-  `UnsafeCell` protocols). CI also runs the library's tests under Miri
+  --test par_iter --test properties --test scope --test sleep_release
+  --test busy_pool`: checks the unsafe code (stack jobs, stolen jobs,
+  disjoint sub-slices, `UnsafeCell` protocols). CI also runs the library's tests under Miri
   on Windows, where Miri checks the real `WaitOnAddress` calls; on Linux
   and macOS Miri cannot run the raw OS calls, so there the portable
   fallback is checked instead.
@@ -458,7 +470,8 @@ feature).
   model-checks the lock-free steal range, the job deque, the sleep and
   wake-up handshake of the epoch signal, and the completion latch, and
   checks whole rounds with two and three threads, with a bounded number of
-  preemptions, for workers that fall asleep before the round ends.
+  preemptions, for workers that fall asleep before the round ends or are
+  away helping another caller.
 * `cargo clippy --all-targets --all-features` with `clippy::pedantic` and
   `undocumented_unsafe_blocks` enabled in `Cargo.toml`.
 

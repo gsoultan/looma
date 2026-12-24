@@ -8,12 +8,16 @@ use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Instant;
 
 use super::ThreadPool;
+use super::attendance::{Attendance, Place};
 use super::context::{self, NestedGuard};
+use super::guest_call::GuestMember;
+use super::guests::Guests;
 use super::job::JobRef;
-use super::stealing::{Finish, Stealing};
-use crate::sched::StealRange;
-use crate::stats::{IdleTimer, Stats};
-use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use super::round_end::Finish;
+use super::stealing::{self, RoundMember, Stealing};
+use crate::sched::{JobDeque, StealRange};
+use crate::stats::{Counters, IdleTimer, Stats};
+use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use crate::sync::{CachePadded, CountLatch, EpochSignal, Groups, SpinPolicy};
 
 type PanicPayload = Box<dyn Any + Send + 'static>;
@@ -23,24 +27,21 @@ type PanicPayload = Box<dyn Any + Send + 'static>;
 /// Everything is allocated once when the pool is built; running a parallel
 /// call touches only this preallocated state and the caller's stack.
 pub(crate) struct Registry {
-    signal: EpochSignal,
-    latch: CountLatch,
-    /// The closure of the current round. Written only by the submitter while
-    /// holding `submit` and while no worker is running a round; read by
-    /// workers only between observing a new epoch and counting down.
-    job: UnsafeCell<Option<JobRef>>,
-    /// Participants that take part in the current round (a prefix of all
-    /// participants, for per-call thread budgets). Published like `job`.
-    active: AtomicUsize,
+    /// Wakes workers between rounds: for a new round, for a guest's job, or
+    /// to exit.
+    pub(super) signal: EpochSignal,
+    pub(super) latch: CountLatch,
+    round: CachePadded<Round>,
     terminate: AtomicBool,
     /// Set when the submitter finished a round last, so that waking the
     /// workers asleep in it was left for the next round (see `Finish::Last`).
     /// Only the submitter touches it, under the submit lock.
     deferred_wake: AtomicBool,
-    /// The pool handle whose call is running the current round, so that
-    /// nested calls can find their pool. Written by the submitter under the
-    /// `submit` lock; only meaningful while a round is running, when that
-    /// handle is borrowed by the call and therefore cannot move or drop.
+    /// The pool handle, so that nested calls can find their pool. Written
+    /// at the start of every call that runs on several threads; only
+    /// meaningful while such a call runs, when the handle is borrowed by the
+    /// call and therefore cannot move or drop. A registry has one handle, so
+    /// calls that overlap all write the same pointer.
     owner: AtomicPtr<ThreadPool>,
     /// First panic raised by a worker in the current round.
     panic: Mutex<Option<PanicPayload>>,
@@ -49,20 +50,39 @@ pub(crate) struct Registry {
     /// One steal range per participant (index 0 is the submitting thread).
     slots: Box<[CachePadded<StealRange>]>,
     /// Work stealing for nested parallel calls.
-    stealing: Stealing,
+    pub(super) stealing: Stealing,
+    /// Calls that arrived while another caller had the pool.
+    pub(super) guests: Guests,
+    pub(super) attendance: Attendance,
     /// Participants that share a NUMA node, as consecutive indices (one
     /// group when the topology is unknown). Thieves look here first.
     nodes: Groups,
-    stats: Stats,
-    spin: SpinPolicy,
+    pub(super) stats: Stats,
+    pub(super) spin: SpinPolicy,
 }
 
-// SAFETY: every field except `job` is `Sync`. Access to `job` is serialized
-// by the protocol documented on the field: the submitter writes it under the
-// `submit` lock before `signal.advance()` (a release), workers read it after
-// observing that epoch (an acquire) and finish reading before
-// `latch.count_down()`, and the submitter writes again only after
-// `latch.wait()` observed every count-down.
+/// The current round, as the workers see it.
+struct Round {
+    /// Counts rounds. Stored last, with `Release`: a worker that sees a new
+    /// number here sees everything else about that round.
+    number: AtomicU32,
+    /// The closure of the round. Written only by the submitter while holding
+    /// `submit` and while no worker takes part in a round; read by workers
+    /// only between observing a new round and counting down.
+    job: UnsafeCell<Option<JobRef>>,
+    /// Participants that take part in the round (a prefix of all
+    /// participants, for per-call thread budgets).
+    active: AtomicUsize,
+}
+
+// SAFETY: every field except `Round::job` is `Sync`. Access to `job` is
+// serialized by the protocol documented on the field: the submitter writes it
+// under the `submit` lock before it stores the round's number (a release),
+// workers read it after observing that number (an acquire) and finish reading
+// before `latch.count_down()`, and the submitter writes again only after
+// `latch.wait()` observed every count-down. The submitter counts down for
+// some workers itself, but only for those that have finished with the round
+// or never will take part in it (see `Attendance`).
 unsafe impl Sync for Registry {}
 // SAFETY: as above; `JobRef` is `Send` and the rest is `Send`.
 unsafe impl Send for Registry {}
@@ -82,8 +102,11 @@ impl Registry {
             // Arrivals are counted per NUMA node, so that only the last
             // arrival on each node touches a line shared across nodes.
             latch: CountLatch::new(nodes.clone()),
-            job: UnsafeCell::new(None),
-            active: AtomicUsize::new(participants),
+            round: CachePadded::new(Round {
+                number: AtomicU32::new(0),
+                job: UnsafeCell::new(None),
+                active: AtomicUsize::new(participants),
+            }),
             terminate: AtomicBool::new(false),
             deferred_wake: AtomicBool::new(false),
             owner: AtomicPtr::new(core::ptr::null_mut()),
@@ -93,6 +116,8 @@ impl Registry {
                 .map(|_| CachePadded::new(StealRange::default()))
                 .collect(),
             stealing: Stealing::new(nodes.clone()),
+            guests: Guests::new(participants),
+            attendance: Attendance::new(&nodes),
             nodes,
             stats: Stats::new(participants),
             spin,
@@ -110,10 +135,7 @@ impl Registry {
     pub(crate) fn begin<'r>(&'r self, pool: &'r ThreadPool) -> Session<'r> {
         debug_assert!(core::ptr::eq(pool.registry(), self));
         let guard = lock(&self.submit);
-        // Release: read by participants of the rounds this session runs,
-        // which start after the epoch is advanced.
-        self.owner
-            .store(core::ptr::from_ref(pool).cast_mut(), Ordering::Release);
+        self.set_owner(pool);
         Session {
             registry: self,
             _guard: guard,
@@ -129,35 +151,89 @@ impl Registry {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        self.owner
-            .store(core::ptr::from_ref(pool).cast_mut(), Ordering::Release);
+        self.set_owner(pool);
         Some(Session {
             registry: self,
             _guard: guard,
         })
     }
 
-    /// The pool handle that started the round this thread is taking part in.
+    pub(super) fn set_owner(&self, pool: &ThreadPool) {
+        debug_assert!(core::ptr::eq(pool.registry(), self));
+        // Release: read by threads that take part in the call, which start
+        // after they acquire its round or one of its jobs.
+        self.owner
+            .store(core::ptr::from_ref(pool).cast_mut(), Ordering::Release);
+    }
+
+    /// The pool handle whose call this thread is taking part in.
     ///
     /// # Safety
     ///
-    /// Must be called from user code running inside a round of this
-    /// registry, and the reference must not outlive that round.
+    /// Must be called from user code running inside a round or a guest's
+    /// call of this registry, and the reference must not outlive that call.
     pub(crate) unsafe fn owner(&self) -> &ThreadPool {
         let owner = self.owner.load(Ordering::Acquire);
         debug_assert!(!owner.is_null());
-        // SAFETY: `begin` stored a pointer to the handle borrowed by the
-        // call that runs the current round. That borrow lasts until the
-        // round is over, and per the caller's contract so does this use.
+        // SAFETY: the call stored a pointer to the handle it borrows. That
+        // borrow lasts until the call is over, and per the caller's contract
+        // so does this use.
         unsafe { &*owner }
     }
 
+    /// The counters shared with users.
+    #[cfg(feature = "stats")]
     pub(crate) fn stats(&self) -> &Stats {
         &self.stats
     }
 
-    pub(crate) fn stealing(&self) -> &Stealing {
-        &self.stealing
+    /// The counters of the thread with index `me`, which may be in a guest's
+    /// call. A guest counts as participant 0, like any other caller.
+    pub(crate) fn counters(&self, me: usize) -> &Counters {
+        let participants = self.participants();
+        self.stats.of(match me.checked_sub(participants) {
+            None => me,
+            Some(lane) if lane < participants => lane,
+            Some(_) => 0,
+        })
+    }
+
+    /// The deque on which the thread with index `me` offers nested jobs.
+    fn deque(&self, me: usize) -> &JobDeque<super::stack_job::JobHeader> {
+        match me.checked_sub(self.participants()) {
+            None => self.stealing.deque(me),
+            Some(lane) => self.guests.deque(lane),
+        }
+    }
+
+    /// Whether the thread with index `me` has offered jobs that nobody has
+    /// taken yet. A cheap sign that the other threads are busy, used by
+    /// nested loops to decide whether splitting further is worth it.
+    pub(crate) fn has_unstolen_jobs(&self, me: usize) -> bool {
+        self.deque(me).has_entries()
+    }
+
+    /// Runs `a` and `b` as the thread with index `me`, offering `b` to idle
+    /// threads. Indices below `participants()` are those of the current
+    /// round; the rest are lanes of [`Guests`], in a guest's call.
+    pub(crate) fn join<A, B, RA, RB>(&self, me: usize, a: A, b: B) -> (RA, RB)
+    where
+        A: FnOnce() -> RA + Send,
+        B: FnOnce() -> RB + Send,
+        RA: Send,
+        RB: Send,
+    {
+        match me.checked_sub(self.participants()) {
+            None => {
+                let member = RoundMember {
+                    stealing: &self.stealing,
+                    me,
+                    stats: &self.stats,
+                };
+                stealing::join(&member, self.spin, a, b)
+            }
+            Some(lane) => stealing::join(&GuestMember::new(self, lane), self.spin, a, b),
+        }
     }
 
     /// The participants on the same NUMA node as `index`.
@@ -177,54 +253,78 @@ impl Registry {
         self.stealing.wake_sleepers();
     }
 
+    /// The number of the last round published.
+    pub(super) fn round(&self) -> u32 {
+        self.round.number.load(Ordering::Acquire)
+    }
+
     /// Main loop of worker thread `index` (1-based; 0 is the submitter).
     pub(crate) fn worker_main(&self, index: usize) {
         context::mark_worker_thread(self, index);
+        // The last round this worker is done with.
         let mut seen = 0;
+        let mut epoch = 0;
         loop {
-            let idle = IdleTimer::start();
-            seen = self.signal.wait_for_change(seen, self.spin);
-            self.stats.of(index).idle(idle);
+            let round = self.round();
+            if round != seen {
+                seen = self.attend(index, round);
+                continue;
+            }
             if self.terminate.load(Ordering::Acquire) {
                 return;
             }
-            // SAFETY: we observed the new epoch with acquire ordering, so the
-            // submitter's write of `job` is visible and, per the protocol on
-            // `Registry::job`, not concurrent with this read.
-            let job = unsafe { *self.job.get() };
-            // Relaxed: published together with `job` by the epoch.
-            let active = self.active.load(Ordering::Relaxed);
-            if index >= active {
-                // Outside this call's thread budget: sit the round out.
-                self.latch.count_down(index);
+            if self.guests.want_help() {
+                match self.help_guest(index, Place::Between(seen)) {
+                    Place::Between(round) => seen = round,
+                    Place::Inside(_) => unreachable!("joined a round while away"),
+                }
                 continue;
             }
-            self.stats.of(index).round();
-            if let Some(job) = job {
-                // SAFETY: the submitter keeps the closure alive until every
-                // worker has counted down, which we do only after this call.
-                let result = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-                    job.execute(index);
-                }));
-                if let Err(payload) = result {
-                    self.record_panic(payload);
-                }
-            }
-            // Never unwinds: stolen jobs catch their own panics.
-            match self
-                .stealing
-                .finish_and_help(index, self.spin, &self.stats, None)
-            {
-                Finish::Done => self.latch.count_down(index),
-                Finish::Last => {
-                    self.latch.count_down(index);
-                    // Touches only the registry, so it is fine if the
-                    // submitter has returned or started another round.
-                    self.stealing.wake_sleepers();
-                }
-                Finish::Released => {}
+            let idle = IdleTimer::start();
+            epoch = self
+                .signal
+                .wait_for_change(epoch, self.spin, || self.guests.want_help());
+            self.stats.of(index).idle(idle);
+        }
+    }
+
+    /// Takes part in `round`, which worker `index` has just seen. Returns
+    /// the last round it is done with.
+    fn attend(&self, index: usize, round: u32) -> u32 {
+        // SAFETY: we observed the new round with acquire ordering, so the
+        // submitter's write of `job` is visible and, per the protocol on
+        // `Round::job`, not concurrent with this read.
+        let job = unsafe { *self.round.job.get() };
+        // Relaxed: published together with `job` by the round's number.
+        let active = self.round.active.load(Ordering::Relaxed);
+        if index >= active {
+            // Outside this call's thread budget: sit the round out.
+            self.latch.count_down(index);
+            return round;
+        }
+        self.stats.of(index).round();
+        if let Some(job) = job {
+            // SAFETY: the submitter keeps the closure alive until every
+            // worker has counted down, which we do only after this call.
+            let result = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+                job.execute(index);
+            }));
+            if let Err(payload) = result {
+                self.record_panic(payload);
             }
         }
+        // Never unwinds: stolen jobs catch their own panics.
+        match self.finish_as_worker(index, round) {
+            Finish::Done => self.latch.count_down(index),
+            Finish::Last => {
+                self.latch.count_down(index);
+                // Touches only the registry, so it is fine if the
+                // submitter has returned or started another round.
+                self.stealing.wake_sleepers();
+            }
+            Finish::CountedOut(last) => return last,
+        }
+        round
     }
 
     fn record_panic(&self, payload: PanicPayload) {
@@ -249,51 +349,82 @@ impl Session<'_> {
         &self.registry.slots[..active]
     }
 
-    /// Runs `job(i)` once for every participant `i` in `0..active`, with
-    /// `i == 0` on the calling thread, and returns when all of them have
-    /// finished. Participants at or above `active` do no work this round.
+    /// Runs `job(i)` on the participants `i` in `0..active`, at most once
+    /// each, with `i == 0` on the calling thread, and returns when all calls
+    /// have finished. Participants at or above `active` do no work this
+    /// round.
+    ///
+    /// A participant that is busy with a guest's job until the caller has
+    /// finished `job(0)` is left out, so `job` must share out its work
+    /// dynamically: when `job(0)` returns, all of it must be done or claimed
+    /// by a participant that has started.
     ///
     /// If any participant panics, the first panic is resumed here after all
     /// participants have finished.
     pub(crate) fn run<F: Fn(usize) + Sync>(&self, active: usize, job: &F) {
+        self.run_round(active, 1, job);
+    }
+
+    /// Like [`run`](Self::run), but runs `job(i)` exactly once for every `i`
+    /// in `0..active`, waiting for participants that are busy with a guest's
+    /// job.
+    pub(crate) fn run_on_all<F: Fn(usize) + Sync>(&self, active: usize, job: &F) {
+        self.run_round(active, active, job);
+    }
+
+    /// Runs a round that participants from `optional` on may miss.
+    fn run_round<F: Fn(usize) + Sync>(&self, active: usize, optional: usize, job: &F) {
         let registry = self.registry;
         debug_assert!((1..=registry.participants()).contains(&active));
         // SAFETY: we hold the submit lock, and the previous round ended with
-        // `latch.wait()`, so no worker is reading `job` (see `Registry::job`).
-        unsafe { *registry.job.get() = Some(JobRef::new(job)) };
+        // `latch.wait()`, so no worker is reading `job` (see `Round::job`).
+        unsafe { *registry.round.job.get() = Some(JobRef::new(job)) };
         registry.latch.reset(1..registry.participants());
-        registry.active.store(active, Ordering::Relaxed);
+        registry.round.active.store(active, Ordering::Relaxed);
+        registry.attendance.begin_round();
         registry.stealing.reset_round(active);
+        // Only submitters write it, under the submit lock.
+        let round = registry
+            .round
+            .number
+            .load(Ordering::Relaxed)
+            .wrapping_add(1);
+        registry.round.number.store(round, Ordering::Release);
         if registry.deferred_wake.swap(false, Ordering::Relaxed) {
             registry.stealing.wake_sleepers();
         }
         registry.signal.advance();
 
         let own = {
-            let _nested = NestedGuard::enter(registry);
+            let _nested = NestedGuard::enter(registry, 0);
             registry.stats.of(0).round();
             let started = Instant::now();
             let own = panic::catch_unwind(AssertUnwindSafe(|| job(0)));
-            let finish =
-                registry
-                    .stealing
-                    .finish_and_help(0, registry.spin, &registry.stats, Some(started));
-            if finish == Finish::Last {
+            registry
+                .attendance
+                .excuse_absent(optional.max(1), round, |index| {
+                    if index < active {
+                        // Never the last arrival: our own is still to come.
+                        registry.stealing.arrive(index);
+                    }
+                    registry.latch.count_down(index);
+                });
+            if registry.finish_as_submitter(started) == Finish::Last {
                 // Sleepers are released below and woken at the next round
                 // or on shutdown, off this call's critical path.
                 registry.deferred_wake.store(true, Ordering::Relaxed);
             }
             own
         };
-        // Workers asleep until the end of the round need not be waited for.
+        // Workers with nothing left to do in the round need not be waited for.
         registry
-            .stealing
-            .release_sleepers(|index| registry.latch.count_down(index));
+            .attendance
+            .release_idle(round, |index| registry.latch.count_down(index));
 
         // Must wait even if our own share panicked: workers still borrow `job`.
         registry.latch.wait(registry.spin);
         // SAFETY: every worker has counted down, so none is reading `job`.
-        unsafe { *registry.job.get() = None };
+        unsafe { *registry.round.job.get() = None };
 
         let worker_panic = registry.take_panic();
         if let Err(payload) = own {
@@ -314,13 +445,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Interleaving checks of whole rounds with loom, through the
 /// same `Session::run` and `worker_main` as the real pool, for the hand-off
 /// at the end of a round: workers that fall asleep are counted out by the
-/// submitter ([`Stealing::release_sleepers`]) and may be woken only by the
-/// next round or by shutdown. A lost wake-up shows up as a deadlock.
+/// submitter ([`Attendance::release_idle`]) and may be woken only by the
+/// next round or by shutdown. The models with a guest check the two promises
+/// made to callers that share a pool: the first never waits for the other's
+/// jobs, and a worker with nothing to do always finds them. A lost wake-up
+/// shows up as a deadlock.
 /// `RUSTFLAGS="--cfg loom" cargo test --release --lib loom`.
 #[cfg(all(test, loom))]
 mod loom_tests {
     use std::sync::Arc;
 
+    use loom::sync::Notify;
     use loom::sync::atomic::{AtomicUsize, Ordering};
     use loom::thread;
 
@@ -386,5 +521,168 @@ mod loom_tests {
     #[test]
     fn either_of_two_workers_may_be_released() {
         check_rounds(3, &[3, 3], 1);
+    }
+
+    /// Runs `call` as a guest's call on a pool with one worker, then shuts
+    /// the pool down. `call` gets the pool and its thread's index.
+    ///
+    /// One thread is the guest and, if `call` runs rounds, their submitter.
+    /// That leaves far fewer interleavings than two callers, and the worker
+    /// still meets the guest's jobs before, during and after the rounds.
+    fn check_guest(preemptions: usize, call: impl Fn(&ThreadPool, usize) + Sync + Send + 'static) {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(preemptions);
+        model.max_branches = 10_000;
+        model.check(move || {
+            let registry = Arc::new(Registry::new(2, NO_SPIN, Groups::single(2)));
+            let pool = ThreadPool {
+                registry: Arc::clone(&registry),
+                workers: Vec::new(),
+            };
+            let worker = {
+                let registry = Arc::clone(&registry);
+                thread::spawn(move || registry.worker_main(1))
+            };
+            let guest = registry.guest(&pool, 2).unwrap();
+            guest.run(|me| call(&pool, me));
+            drop(guest);
+            // Asks the worker to exit.
+            drop(pool);
+            worker.join().unwrap();
+        });
+    }
+
+    /// Runs one round on up to two participants and checks who took part:
+    /// the caller, and the worker if it is within `active`, which only a
+    /// round `on_all` may insist on.
+    fn run_round_that_workers_may_miss(pool: &ThreadPool, active: usize, on_all: bool) {
+        let calls = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let count = |index: usize| {
+            calls[index].fetch_add(1, Ordering::Relaxed);
+        };
+        let session = pool.registry().begin(pool);
+        if on_all {
+            session.run_on_all(active, &count);
+        } else {
+            session.run(active, &count);
+        }
+        let [caller, worker] = calls.map(|calls| calls.load(Ordering::Relaxed));
+        assert_eq!(caller, 1);
+        assert!(worker < active && (worker == active - 1 || !on_all));
+    }
+
+    /// Runs `rounds` (see [`check_rounds`]) while a guest offers a job that
+    /// cannot finish before they are over: if a round ever waited for a
+    /// worker that runs it, that would be a deadlock.
+    fn check_rounds_never_wait_for_a_guests_job(rounds: &'static [usize], preemptions: usize) {
+        check_guest(preemptions, move |pool, me| {
+            let rounds_over = Notify::new();
+            let run_rounds = || {
+                for &active in rounds {
+                    run_round_that_workers_may_miss(pool, active, false);
+                }
+                rounds_over.notify();
+            };
+            pool.registry().join(me, run_rounds, || rounds_over.wait());
+        });
+    }
+
+    #[test]
+    fn a_round_never_waits_for_a_guests_job() {
+        check_rounds_never_wait_for_a_guests_job(&[2], 2);
+    }
+
+    #[test]
+    fn a_worker_may_miss_rounds_while_it_helps_a_guest() {
+        check_rounds_never_wait_for_a_guests_job(&[2, 2], 2);
+    }
+
+    #[test]
+    fn a_worker_beyond_the_budget_may_help_a_guest() {
+        check_rounds_never_wait_for_a_guests_job(&[1, 2], 2);
+    }
+
+    #[test]
+    fn a_round_for_all_waits_for_a_worker_that_helps_a_guest() {
+        check_guest(2, |pool, me| {
+            let run_rounds = || {
+                run_round_that_workers_may_miss(pool, 2, true);
+                run_round_that_workers_may_miss(pool, 2, true);
+            };
+            let ((), helped) = pool.registry().join(me, run_rounds, || 7);
+            assert_eq!(helped, 7);
+        });
+    }
+
+    /// The guest is stuck until the worker takes its job, so a worker that
+    /// slept through the offer would be a deadlock.
+    #[test]
+    fn a_worker_between_rounds_joins_a_guest() {
+        check_guest(2, |pool, me| {
+            let taken = Notify::new();
+            pool.registry().join(me, || taken.wait(), || taken.notify());
+        });
+    }
+
+    /// As above, while the submitter's share of a round goes on.
+    #[test]
+    fn a_worker_done_with_its_share_joins_a_guest() {
+        check_guest(2, |pool, me| {
+            let taken = Notify::new();
+            let run_round = || {
+                pool.registry().begin(pool).run(2, &|index| {
+                    if index == 0 {
+                        taken.wait();
+                    }
+                });
+            };
+            pool.registry().join(me, run_round, || taken.notify());
+        });
+    }
+
+    /// The guest comes while the round goes on, when the worker may already
+    /// be asleep in it.
+    #[test]
+    fn a_worker_asleep_in_a_round_joins_a_guest() {
+        check_guest(2, |pool, me| {
+            let taken = Notify::new();
+            pool.registry().begin(pool).run(2, &|index| {
+                if index == 0 {
+                    pool.registry().join(me, || taken.wait(), || taken.notify());
+                }
+            });
+        });
+    }
+
+    /// Two callers on two threads: one gets the pool, one is a guest.
+    #[test]
+    fn a_round_and_a_guests_join_run_side_by_side() {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(1);
+        model.max_branches = 10_000;
+        model.check(|| {
+            let registry = Arc::new(Registry::new(2, NO_SPIN, Groups::single(2)));
+            let pool = Arc::new(ThreadPool {
+                registry: Arc::clone(&registry),
+                workers: Vec::new(),
+            });
+            let worker = {
+                let registry = Arc::clone(&registry);
+                thread::spawn(move || registry.worker_main(1))
+            };
+            let guest = {
+                let pool = Arc::clone(&pool);
+                thread::spawn(move || {
+                    let guest = pool.registry().guest(&pool, 2).unwrap();
+                    let results = guest.run(|me| pool.registry().join(me, || 1, || 2));
+                    assert_eq!(results, (1, 2));
+                })
+            };
+            run_round_that_workers_may_miss(&pool, 2, false);
+            guest.join().unwrap();
+            // Asks the worker to exit.
+            drop(pool);
+            worker.join().unwrap();
+        });
     }
 }

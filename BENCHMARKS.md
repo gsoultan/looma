@@ -236,6 +236,27 @@ use the tables above for timing.
 A burst of 100 `sum 1k` calls from a cold pool, plus the idle tail until
 every thread is asleep again: **rayon 7.5 ms CPU, looma 2.0 ms CPU**.
 
+## Several callers
+
+Threads that call into one pool of 4 threads at the same time
+(`cargo run --release --example contention`, medians of five runs that
+alternate between the versions; Rust 1.97). The long loop takes 42 ms on one
+thread.
+
+| Case | rayon | looma 0.3.1 | looma now |
+|---|---:|---:|---:|
+| long loop beside a `join` that holds two threads | 22.4 ms | 43.8 ms | 23.2 ms |
+| two long loops at once | 22.4 ms | 24.0 ms | 24.9 ms |
+| 2 callers, 500 sums of 1k each | 32.3 ms | 2.5 ms | 2.9 ms |
+| 4 callers, 500 sums of 1k each | 20.8 ms | 4.8 ms | 5.2 ms |
+| 2 callers, 500 sums of 100k each | 48.7 ms | 17.6 ms | 16.8 ms |
+| 4 callers, 500 sums of 100k each | 93.1 ms | 20.1 ms | 18.4 ms |
+| 100-item loop beside long loops | 0.46 ms | 0.21 ms | 0.22 ms |
+
+The first row is the case the change is for: 0.3.1 left two threads idle
+while the second caller worked alone. The other rows differ from 0.3.1 by
+about as much as the runs differ from each other.
+
 ## Two cores
 
 Pinned with `taskset -c 0,1`, both pools at 2 threads
