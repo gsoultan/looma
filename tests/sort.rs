@@ -93,6 +93,55 @@ fn every_pattern_and_length() {
     });
 }
 
+/// Sorted input with strays: few and many, scattered and in clusters, too
+/// large and too small, at the ends and in the middle.
+#[test]
+fn nearly_sorted_input() {
+    let mut next = random();
+    let mut inputs = Vec::new();
+    for len in [8_193_u64, 70_001, LEN as u64] {
+        let ordered: Vec<u64> = (0..len).map(|i| i / 3).collect();
+        let mut swapped = |every: u64| {
+            let mut values = ordered.clone();
+            for _ in 0..len.div_ceil(every) {
+                let a = usize::try_from(next() % len).unwrap();
+                let b = usize::try_from(next() % len).unwrap();
+                values.swap(a, b);
+            }
+            values
+        };
+        for every in [len, 10_000, 1_000, 100, 30, 10] {
+            let values = swapped(every);
+            inputs.push((format!("1 in {every} swapped"), values.clone()));
+            let reversed = values.into_iter().rev().collect();
+            inputs.push((format!("1 in {every} swapped, reversed"), reversed));
+        }
+        for start in [0, len / 4, len / 2, len - 50] {
+            for stray in [0, len] {
+                let mut values = ordered.clone();
+                let start = usize::try_from(start).unwrap();
+                values[start..start + 50].fill(stray);
+                inputs.push((format!("50 times {stray} at {start}"), values));
+            }
+            let mut values = ordered.clone();
+            let start = usize::try_from(start).unwrap();
+            for value in &mut values[start..start + 50] {
+                *value = next() % len;
+            }
+            inputs.push((format!("50 random items at {start}"), values));
+        }
+    }
+    on_pools(|| {
+        for (name, input) in &inputs {
+            let mut expected = input.clone();
+            expected.sort_unstable();
+            let mut values = input.clone();
+            values.par_sort_unstable();
+            assert!(values == expected, "{name}, {}", input.len());
+        }
+    });
+}
+
 #[test]
 fn stable_keeps_the_order_of_equal_items() {
     let mut inputs = patterns(LEN);
