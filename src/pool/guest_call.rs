@@ -10,6 +10,7 @@ use super::context::NestedGuard;
 use super::registry::Registry;
 use super::stack_job::JobHeader;
 use super::stealing::{self, Member};
+use super::task_scope;
 use crate::sched::JobDeque;
 use crate::stats::Counters;
 use crate::sync::atomic::{Ordering, fence};
@@ -45,17 +46,30 @@ impl Registry {
         self.signal.epoch();
         // Also when leaving from inside a round: the submitter may have
         // counted this worker out of that one and begun the next already.
-        let needed = match from {
+        let needed = || match from {
             Place::Inside(round) => self.round() != round || self.stealing.all_finished(),
             Place::Between(round) => self.round() != round,
         };
-        if !needed {
+        if !needed() {
             self.guests.help(index, |job| {
                 // Inside the job this thread is a member of the party.
                 let _nested = NestedGuard::enter(self, self.participants() + index);
                 self.stats.of(index).job_steal();
                 // SAFETY: `job` was just stolen, see `run_guest_job`.
                 unsafe { self.run_guest_job(job) };
+                // Scope tasks that the job spawned and did not wait for.
+                // They must not stay on this lane when the worker leaves.
+                while let Some(task) = self.guests.deque(index).pop() {
+                    if needed() {
+                        // SAFETY: only tasks are left on the lane once the
+                        // job is over; this one was just popped and has not
+                        // run.
+                        unsafe { task_scope::hand_back(task) };
+                    } else {
+                        // SAFETY: as above, so it is live and ours alone.
+                        unsafe { stealing::run_stolen(task) };
+                    }
+                }
             });
         }
         self.attendance.come_back(index)

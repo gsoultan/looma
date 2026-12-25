@@ -9,12 +9,18 @@
 //! participant has finished, so recursive `join` trees, and the nested
 //! loops built on them, spread across all threads. Nothing here allocates
 //! after the pool is built.
+//!
+//! The tasks of a scope (see [`TaskScope`](super::task_scope::TaskScope))
+//! are on the same deques. Unlike a job of `join`, which its own thread takes
+//! back before `join` returns, a task may stay on the deque of the thread
+//! that spawned it when that thread moves on. So a thread must run the tasks
+//! on its deque ([`JobDeque::pop_since`]) before it looks for other work.
 
 use std::panic::{self, AssertUnwindSafe};
 
 use core::ops::Range;
 
-use super::stack_job::{JobHeader, StackJob};
+use super::stack_job::{JobHeader, ROUND, StackJob};
 use crate::sched::{JobDeque, Steal};
 use crate::stats::{Counters, IdleTimer, Stats};
 use crate::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -27,12 +33,12 @@ const DEQUE_CAPACITY: usize = if cfg!(all(test, loom)) { 2 } else { 1024 };
 
 thread_local! {
     static RNG: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-    /// Stolen jobs running on this thread: each has an owner blocked in
-    /// `join` until it returns.
+    /// Stolen jobs and scope tasks running on this thread: each has an owner
+    /// blocked in `join` or `scope` until it returns.
     static STOLEN_RUNNING: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-/// Stolen jobs that are running on this thread, nested in one another.
+/// Stolen jobs and scope tasks that are running on this thread, nested in one another.
 /// Each one's owner waits for it, so code running here must not block on
 /// anything those owners have yet to do.
 pub(crate) fn stolen_jobs_running() -> usize {
@@ -169,10 +175,10 @@ impl Stealing {
         match self.steal(me) {
             Some(job) => {
                 stats.of(me).job_steal();
-                // SAFETY: a deque entry points to a live, unexecuted
-                // `StackJob` whose owner is blocked in `join` until the job
-                // is done or popped back, and the successful steal makes us
-                // its only executor.
+                // SAFETY: a deque entry points to a live, unexecuted job
+                // whose owner is blocked in `join` or `scope` until it is
+                // done or popped back, and the successful steal makes us its
+                // only executor.
                 unsafe { run_stolen(job) };
                 // The job's owner may be asleep waiting for it.
                 self.activity.notify_sleepers();
@@ -211,7 +217,8 @@ impl Stealing {
     }
 }
 
-/// Runs a stolen job. Never unwinds: stolen jobs catch their own panics.
+/// Runs a stolen job or a scope task. Never unwinds: both catch their
+/// own panics.
 ///
 /// # Safety
 ///
@@ -254,7 +261,7 @@ impl Member for RoundMember<'_> {
     }
 
     fn party(&self) -> usize {
-        usize::MAX
+        ROUND
     }
 
     fn announce_job(&self) {
@@ -298,20 +305,22 @@ where
     // frame must not unwind before it is popped back or done.
     let result_a = panic::catch_unwind(AssertUnwindSafe(a));
 
-    let job_b_stolen = match deque.pop() {
-        Some(job) => {
-            // Every push made while `a` ran was popped (or waited for) by
-            // the nested `join` that made it, so the top is `job_b`.
-            assert!(
-                core::ptr::eq(job, job_b.header()),
-                "join deque out of order"
-            );
-            false
+    let job_b_stolen = loop {
+        match deque.pop() {
+            // Every job that a `join` inside `a` pushed was taken back by it,
+            // so all that can be above `job_b` are tasks that `a` spawned on
+            // a scope around this call.
+            Some(job) if core::ptr::eq(job, job_b.header()) => break false,
+            // SAFETY: a task just popped is live and ours alone to run.
+            Some(task) => unsafe { run_stolen(task) },
+            // Thieves take the oldest job first, so `job_b` went before any
+            // job below it: it cannot be one of those that is popped above.
+            None => break true,
         }
-        None => true,
     };
     if job_b_stolen {
-        wait_until_done(member, &job_b, spin);
+        // Runs other jobs until the thief of `job_b` has finished it.
+        help_until(member, spin, deque.mark(), || job_b.is_done(), &NoMore);
     }
 
     let result_a = match result_a {
@@ -327,20 +336,52 @@ where
     (result_a, result_b)
 }
 
-/// Runs other jobs until the thief of `job` has finished it.
-fn wait_until_done<F, R>(member: &impl Member, job: &StackJob<F, R>, spin: SpinPolicy)
-where
-    F: FnOnce() -> R + Send,
-    R: Send,
-{
-    while !job.is_done() {
-        if member.run_one_stolen() {
+/// Where a waiting thread can get tasks that are not on any deque yet.
+pub(crate) trait Backlog {
+    /// Moves some of them to this thread's deque. Returns `false` if there
+    /// were none.
+    fn refill(&self) -> bool;
+    /// Whether [`refill`](Self::refill) may find a task.
+    fn has_tasks(&self) -> bool;
+}
+
+/// No backlog.
+struct NoMore;
+
+impl Backlog for NoMore {
+    fn refill(&self) -> bool {
+        false
+    }
+
+    fn has_tasks(&self) -> bool {
+        false
+    }
+}
+
+/// Runs jobs until `done()`: first the tasks pushed on `member`'s own deque
+/// since `mark`, then those of `backlog`, then other threads'. Whoever makes
+/// `done()` true must then wake the threads that sleep on the member's side.
+pub(crate) fn help_until(
+    member: &impl Member,
+    spin: SpinPolicy,
+    mark: isize,
+    done: impl Fn() -> bool,
+    backlog: &impl Backlog,
+) {
+    while !done() {
+        if let Some(task) = member.deque().pop_since(mark) {
+            // SAFETY: what is above `mark` are tasks (a `join` takes its own
+            // job back before it returns), and this one is ours alone.
+            unsafe { run_stolen(task) };
+            continue;
+        }
+        if backlog.refill() || member.run_one_stolen() {
             continue;
         }
         let idle = IdleTimer::start();
-        let ready = || job.is_done() || member.work_available();
+        let ready = || done() || backlog.has_tasks() || member.work_available();
         if !spin.spin_until(ready) {
-            // The thief notifies after finishing any stolen job.
+            // A thief notifies after finishing any stolen job.
             member.sleep(ready);
         }
         member.counters().idle(idle);
