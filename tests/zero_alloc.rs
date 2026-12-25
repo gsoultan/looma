@@ -199,7 +199,7 @@ fn more_iterators(pool: &looma::ThreadPool, data: &[u64], deque: &VecDeque<u64>,
     pool.install(|| {
         let folded = data
             .par_iter()
-            .inspect(|&x| drop(black_box(x)))
+            .inspect(|x| _ = black_box(x))
             .try_fold(|| 0u64, |sum, &x| Ok::<u64, ()>(sum ^ x))
             .try_reduce_with(|a, b| Ok(a ^ b));
         black_box(folded.is_some());
