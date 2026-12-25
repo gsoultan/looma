@@ -129,6 +129,53 @@ when they are short; its docs recommend `flat_map_iter` for those. looma
 never splits them. With trivial items, `par_bridge` is slower than a
 sequential loop in both libraries, because every item passes through a lock.
 
+### Scopes with many tasks
+
+`rayon::scope` against `looma::scope`, one run each on the 4-core VM. A
+small task takes about 1 µs. Before this change all tasks of a scope went
+through one queue with a lock, and looma was 2.5 to 4.3 times slower than
+rayon in every row but the first.
+
+| Benchmark | rayon | looma | looma vs rayon |
+|---|---:|---:|---:|
+| 8 large tasks | 133 µs | 57.2 µs | **2.3x faster** |
+| 64 small tasks | 60.1 µs | 37.3 µs | **1.6x faster** |
+| 1,000 small tasks | 599 µs | 460 µs | **1.30x faster** |
+| 10,000 small tasks | 6.16 ms | 5.51 ms | 1.12x faster |
+| task tree, 2^10 leaves | 477 µs | 395 µs | **1.21x faster** |
+| task tree, 2^13 leaves | 3.20 ms | 2.50 ms | **1.28x faster** |
+
+### Three published crates
+
+`fast_image_resize` 6.2.0, `blake3` 1.8.9 and `tokei` 15.0.0, each built
+twice: as published, and with rayon replaced by looma in `Cargo.toml`
+(`rayon = { package = "looma", .. }`, for `blake3` `rayon-core`). No source
+file was changed, and both builds give the same results. Libraries: medians
+of 60 rounds that alternate which one goes first, on 4 threads. `tokei`:
+whole process, medians of 14 runs over a Cargo registry with 18,918 files
+and 60 runs over looma's `src`.
+
+| Work | rayon | looma | looma vs rayon |
+|---|---:|---:|---:|
+| resize RGBA 320x240 to 80x60 | 467 µs | 182 µs | **2.6x faster** |
+| resize 640x480 to 160x120 | 751 µs | 412 µs | **1.8x faster** |
+| resize 1920x1080 to 480x270 | 2.33 ms | 1.82 ms | **1.28x faster** |
+| resize 1920x1080 to 1280x720 | 2.96 ms | 2.64 ms | 1.12x faster |
+| resize 3840x2160 to 1920x1080 | 8.52 ms | 7.75 ms | 1.10x faster |
+| resize 7680x4320 to 1920x1080 | 23.4 ms | 22.1 ms | tie |
+| hash 128 KiB (`update_rayon`) | 36.1 µs | 10.7 µs | **3.4x faster** |
+| hash 1 MiB | 85.2 µs | 51.2 µs | **1.7x faster** |
+| hash 16 MiB | 743 µs | 680 µs | 1.09x faster |
+| hash 256 MiB | 14.9 ms | 14.8 ms | tie |
+| `tokei`, 18,918 files | 892 ms | 900 ms | tie |
+| `tokei`, looma's `src` | 5.9 ms | 5.2 ms | 1.13x faster |
+
+A second run gave the same picture: 2.6x, 1.8x and 1.25x for the first
+three rows, 3.2x and 1.65x for the small hashes. The smaller the work, the
+more of rayon's time is starting it, and that is what looma saves. Large
+inputs are limited by the cores and the memory, and `tokei` over many files
+by reading them.
+
 ### Sorts
 
 `cargo bench --bench vs_rayon -- large_sort`, 10M random `u64`, median:
@@ -326,7 +373,7 @@ MacBook Pro, Apple M5 Pro (5 Super + 10 Performance cores), 24 GB, macOS
 | map 1M `f32` in place | 98.0 µs | 12.1 µs | **8.1x faster** |
 | skewed work, 20k items | 1.38 ms | 1.38 ms | tie |
 | batch of 64 tasks | 30.2 µs | 6.63 µs | **4.6x faster** |
-| `join` of two 1M sums | 102 µs | 140 µs | **rayon 1.37x faster** |
+| `join` of two 1M sums | 102 µs | 140 µs | **rayon 1.37x faster** (now 1.05 to 1.09x, see below) |
 | recursive `join`, fib(30), cutoff 20 | 129 µs | 113 µs | 1.14x faster |
 | recursive `join`, fib(30), cutoff 10 | 157 µs | 113 µs | **1.38x faster** |
 | nested loops, 256 rows x 4,096 | 107 µs | 19.1 µs | **5.6x faster** |
@@ -339,6 +386,19 @@ MacBook Pro, Apple M5 Pro (5 Super + 10 Performance cores), 24 GB, macOS
 The 4 MB `map 1M` fits in the M5 Pro's caches, so it measures dispatch
 rather than memory, which is where looma's lead is largest. A flat `join`
 of two large sums is the one case where rayon is ahead on this machine.
+
+It still is, but by less: the table is from 0.2.0, and the end of a round
+got cheaper in 0.3.1. Measured again with 0.4.1, three runs per version, on
+battery power:
+
+| Benchmark | rayon | looma 0.2.0 | looma 0.4.1 |
+|---|---:|---:|---:|
+| `join` of two 1M sums | 99 to 103 µs | 140 to 141 µs | 107 to 109 µs |
+| recursive `join`, fib(30), cutoff 20 | 180 to 204 µs | | 140 to 151 µs |
+| recursive `join`, fib(30), cutoff 10 | 194 to 213 µs | | 158 to 221 µs |
+
+The recursive rows are slower for both libraries than in the table above,
+most likely because of the battery, so compare only within a row.
 
 ## Scaling and NUMA
 
@@ -485,6 +545,8 @@ nodes, with memory spread over the nodes and all on one, and writes a table.
 * **Recursive `join`** is on par with rayon. Nested joins use bounded
   per-thread Chase-Lev deques of stack jobs with randomized victim
   selection, and stay allocation-free.
+* **Scopes** use the same deques as `join`, so many small tasks cost about
+  as much as with rayon or less.
 * **Allocations:** rayon's `par_iter` and `join` don't allocate either;
   the difference shows up in task batches, where each `scope.spawn` boxes
   its closure.
