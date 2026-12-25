@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use core::fmt;
+use std::env;
 use std::error::Error;
 use std::io;
 use std::num::NonZeroUsize;
@@ -19,6 +20,10 @@ use crate::sync::{Groups, SpinPolicy};
 /// that an idle pool goes quiet almost immediately.
 const DEFAULT_SPIN: Duration = Duration::from_micros(20);
 const DEFAULT_YIELDS: u32 = 4;
+
+/// Environment variable with the default number of threads, so that the
+/// person who runs a program can set it without changing the program.
+const NUM_THREADS_VARIABLE: &str = "LOOMA_NUM_THREADS";
 
 /// Configures and builds a [`ThreadPool`].
 ///
@@ -128,9 +133,13 @@ impl ThreadPoolBuilder {
 
     /// Sets the number of participating threads, including the caller.
     ///
-    /// `0` (the default) means one thread per core chosen with
-    /// `pin_to_cores` (`affinity` feature) if any, otherwise
-    /// [`std::thread::available_parallelism`].
+    /// `0` (the default) means, in this order:
+    ///
+    /// 1. one thread per core chosen with `pin_to_cores` (`affinity`
+    ///    feature), if any;
+    /// 2. the number in the environment variable `LOOMA_NUM_THREADS`, if it
+    ///    is set to a positive number;
+    /// 3. [`std::thread::available_parallelism`].
     pub fn num_threads(mut self, num_threads: usize) -> Self {
         self.num_threads = NonZeroUsize::new(num_threads);
         self
@@ -214,6 +223,7 @@ impl ThreadPoolBuilder {
         let participants = self
             .num_threads
             .or_else(|| NonZeroUsize::new(self.cores.len()))
+            .or_else(|| threads_from(&env::var(NUM_THREADS_VARIABLE).ok()?))
             .or_else(|| thread::available_parallelism().ok())
             .map_or(1, NonZeroUsize::get);
         let cores = CoreIds::detect(self.pin_threads, &self.cores, participants);
@@ -270,6 +280,12 @@ impl ThreadPoolBuilder {
     pub fn build_global(self) -> Result<(), BuildError> {
         global::install(self.build()?)
     }
+}
+
+/// The thread count in `value`. Anything but a positive number is ignored: a
+/// typing error in the environment should not stop a program.
+fn threads_from(value: &str) -> Option<NonZeroUsize> {
+    value.trim().parse().ok()
 }
 
 /// Runs a start or exit handler, aborting the process if it panics: a
