@@ -21,17 +21,30 @@ let evens: Vec<u64> = data.par_iter().copied().filter(|x| x % 2 == 0).collect();
 let first_big = data.par_iter().position_first(|&x| x > 900_000);
 ```
 
+Or change no code at all, and let Cargo hand looma to the crate under
+rayon's name:
+
+```toml
+[dependencies]
+rayon = { package = "looma", version = "0.4" }
+```
+
+This is how three published crates (`tokei`, `fast_image_resize` and
+`blake3`) were built for the comparison in
+[BENCHMARKS.md](BENCHMARKS.md#three-published-crates); none needed another
+change.
+
 ## 2. What carries over unchanged
 
 | | Supported |
 |---|---|
-| Sources | `par_iter()` and `par_iter_mut()` on slices, `Vec` and arrays; `into_par_iter()` on `Vec<T>`, on `&`/`&mut` slices, vectors and arrays, and on integer ranges (`a..b` and `a..=b`, `u8` to `u128`, `i8` to `i128`, `usize`, `isize`); `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_windows`; `par_bridge()` on any `Iterator + Send` |
-| Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `copied`, `cloned`, `enumerate`, `zip`, `chain`, `rev`, `take`, `skip`, `step_by`, `map_init`, `fold`, `with_min_len` |
-| Consumers | `for_each`, `for_each_init`, `reduce(identity, op)`, `sum`, `product`, `count`, `min`, `max`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `collect`, `collect_into_vec`, `par_extend`, `unzip`, `partition` |
-| Fallible | `try_for_each`, `try_reduce`, `collect::<Result<_, _>>()`, `collect::<Option<_>>()` |
-| Early exit | `find_any`, `find_first`, `find_map_any`, `find_map_first`, `any`, `all`, `position_any`, `position_first` |
+| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`), `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `LinkedList`, `BinaryHeap`, `Option` and `Result`; `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_chunk_by`, `par_windows`; `par_lines`, `par_split_whitespace`, `par_chars`, `par_char_indices`, `par_bytes` on strings; `par_bridge()` on any sequential iterator |
+| Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `flatten`, `flatten_iter`, `copied`, `cloned`, `inspect`, `update`, `enumerate`, `zip`, `zip_eq`, `chain`, `chunks`, `rev`, `take`, `skip`, `step_by`, `map_init`, `map_with`, `fold`, `fold_with`, `try_fold`, `try_fold_with`, `with_min_len` |
+| Consumers | `for_each`, `for_each_init`, `for_each_with`, `reduce`, `reduce_with`, `sum`, `product`, `count`, `min`, `max`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `cmp`, `partial_cmp`, `eq`, `ne`, `collect`, `collect_into_vec`, `par_extend`, `unzip`, `partition` |
+| Fallible | `try_for_each`, `try_for_each_init`, `try_for_each_with`, `try_reduce`, `try_reduce_with`, `collect::<Result<_, _>>()`, `collect::<Option<_>>()` |
+| Early exit | `find_any`, `find_first`, `find_last`, `find_map_any`, `find_map_first`, `find_map_last`, `any`, `all`, `position_any`, `position_first`, `position_last` |
 | Collect targets | `Vec`, `String`, `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `BinaryHeap`, `Box<[T]>` |
-| Sorting | `par_sort`, `par_sort_by`, `par_sort_by_key`, `par_sort_unstable`, `par_sort_unstable_by`, `par_sort_unstable_by_key` |
+| Sorting | `par_sort`, `par_sort_by`, `par_sort_by_key`, `par_sort_by_cached_key`, `par_sort_unstable`, `par_sort_unstable_by`, `par_sort_unstable_by_key` |
 | Other | `join`, `scope` / `Scope::spawn`, `current_num_threads`, `ThreadPool::install`, `ThreadPoolBuilder::num_threads` / `stack_size` / `thread_name` / `start_handler` / `exit_handler` / `build` / `build_global` |
 
 `enumerate`, `zip`, `rev`, `collect_into_vec` and the `position_*` searches
@@ -41,8 +54,9 @@ use them before `filter`, `filter_map` or `flat_map`, not after.
 ## 3. What is different
 
 * **Only the calls that build something allocate.** `collect`,
-  `par_extend`, `unzip`, `partition`, the stable `par_sort` and `scope`
-  allocate; every other consumer makes no heap allocation. `collect::<Vec<_>>()` allocates the result once when
+  `par_extend`, `unzip`, `partition`, `chunks`, the stable sorts, `scope`
+  and `par_iter()` on maps, sets, lists and heaps allocate; everything else
+  makes no heap allocation. `collect::<Vec<_>>()` allocates the result once when
   the length is known up front (no `filter`, `filter_map` or `flat_map` in
   the chain); after one of those it also allocates one temporary buffer per thread. To
   reuse a buffer, call `collect_into_vec(&mut vec)`.
@@ -51,6 +65,9 @@ use them before `filter`, `filter_map` or `flat_map`, not after.
   always the same; floating-point sums can differ in the last bits from
   run to run, as they can in rayon. When you need bit-identical results,
   use `looma::fold_reduce_deterministic` or `map_reduce_deterministic`.
+* **Maps, sets, lists and heaps are gathered first.** `par_iter()` on them
+  collects references to the items into a `Vec` on the calling thread, as
+  rayon does.
 * **`min_by_key` and `max_by_key` on ties** may return any of the tied
   items. The key function runs once per item, as in rayon, so the key
   type must be `Send`.
@@ -76,15 +93,23 @@ use them before `filter`, `filter_map` or `flat_map`, not after.
 
 | rayon | looma |
 |---|---|
-| `flatten`, `flatten_iter` | `flat_map(\|x\| x)`, `flat_map_iter(\|x\| x)` |
-| `flat_map` with a closure that returns an array or `Option` | `flat_map_iter` |
-| `par_iter` on `HashMap`, `BTreeMap`, `VecDeque`, `Option` | Collect keys or references into a `Vec` first, or `map.iter().par_bridge()` when the work per item is large |
 | `with_max_len` | `par_chunks(n)` caps the size of each piece |
+| `interleave`, `intersperse` | Compute the item from its index: `(0..n).into_par_iter().map(..)` |
+| `positions(p)` | `enumerate().filter_map(..)` |
+| `partition_map` | `map` to a pair of `Option`s and `unzip`, or two passes with `filter_map` |
+| `fold_chunks(n, ..)` | `chunks(n).map(\|chunk\| chunk.into_iter().fold(..))`, or `par_chunks(n)` on a slice |
+| `take_any`, `skip_any`, `*_any_while`, `while_some` | `take`, `skip`, or a `CancelToken` with `with_cancel` |
+| `par_rchunks`, `par_split`, `par_chunk_by_mut` | `par_chunks`, `par_chunk_by`, or `split_at_mut` and `join` |
+| `par_drain(range)` | `drain(range).collect::<Vec<_>>().into_par_iter()` |
+| `try_*` with a closure that returns an `Option` | Return a `Result`, for example with `ok_or(())` |
 | `rayon::spawn` (detached) | `scope` and spawn inside it; looma has no fire-and-forget tasks |
 | `ThreadPoolBuilder::panic_handler` | Panics propagate to the caller; catch them there |
 | Implementing `ParallelIterator` | Not possible (the traits are sealed); build on slices or index ranges |
 
 ## 5. Choosing the pool
+
+`LOOMA_NUM_THREADS` does what `RAYON_NUM_THREADS` does for rayon: it sets
+the default number of threads, unless the program sets one.
 
 Like rayon, iterators run on the pool that is current where they are
 called: the pool whose `install` closure you are in, or the pool already

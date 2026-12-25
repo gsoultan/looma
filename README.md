@@ -45,6 +45,8 @@ looma against rayon 1.12, both on their default global pool of 4 threads
 | sum 100k `u64` | 34.3 µs | 5.67 µs | **6.0x faster** |
 | map 1k `f32` in place | 37.1 µs | 6.08 µs | **6.1x faster** |
 | batch of 64 tasks | 78.7 µs | 27.2 µs | **2.9x faster** |
+| `scope`, 64 small tasks | 60.1 µs | 37.3 µs | **1.6x faster** |
+| `scope`, 1,000 small tasks | 599 µs | 460 µs | **1.30x faster** |
 | `par_iter().sum()`, 1M `u64` | 145 µs | 51.2 µs | **2.8x faster** |
 | `par_iter_mut().for_each`, 1M | 257 µs | 103 µs | **2.5x faster** |
 | `par_iter().map().collect()`, 1M | 271 µs | 162 µs | **1.67x faster** |
@@ -56,6 +58,21 @@ looma against rayon 1.12, both on their default global pool of 4 threads
 | sum 10M `u64` | 857 µs | 941 µs | tie (memory-bound) |
 | skewed work, 20k items | 578 µs | 572 µs | tie |
 | recursive `join`, fib(30) | 460 µs | 419 µs | tie |
+
+Three published crates, with rayon replaced by looma in `Cargo.toml` and
+nothing else changed:
+
+| Program | rayon | looma | looma vs rayon |
+|---|---:|---:|---:|
+| `fast_image_resize`, 320x240 to 80x60 | 467 µs | 182 µs | **2.6x faster** |
+| `fast_image_resize`, 1080p to 480x270 | 2.33 ms | 1.82 ms | **1.28x faster** |
+| `blake3`, 128 KiB | 36.1 µs | 10.7 µs | **3.4x faster** |
+| `blake3`, 1 MiB | 85.2 µs | 51.2 µs | **1.7x faster** |
+| `blake3`, 256 MiB | 14.9 ms | 14.8 ms | tie |
+| `tokei`, 18,918 files | 892 ms | 900 ms | tie |
+
+More sizes, and how to repeat this, are in
+[BENCHMARKS.md](BENCHMARKS.md#three-published-crates).
 
 CPU time per call, summed over all threads, and heap allocations:
 
@@ -155,6 +172,8 @@ first error, per-thread scratch buffers, sorts, scopes) are in
 
 Every free function and iterator uses the current pool: the one whose
 `ThreadPool::install` closure you are in, or a lazily created global pool.
+The global pool has one thread per available core, or as many as the
+environment variable `LOOMA_NUM_THREADS` says.
 The same methods exist on `ThreadPool`, which you configure with
 `ThreadPool::builder()` (thread count, spin budget, stack size, thread
 names, start and exit handlers, and core pinning with the `affinity`
@@ -164,17 +183,19 @@ feature).
 
 | | |
 |---|---|
-| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, and integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`); `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_windows`; `par_bridge()` on any sequential iterator |
-| Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `copied`, `cloned`, `enumerate`, `zip`, `chain`, `rev`, `take`, `skip`, `step_by`, `map_init`, `fold`, `with_min_len`, `with_cancel` |
-| Consumers | `for_each`, `for_each_init`, `reduce`, `sum`, `product`, `count`, `min`, `max`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `collect`, `collect_into_vec`, `par_extend`, `unzip`, `partition` |
-| Early exit | `find_any`, `find_first`, `find_map_any`, `find_map_first`, `any`, `all`, `position_any`, `position_first`, `try_for_each`, `try_reduce` |
-| Sorting | `par_sort`, `par_sort_by`, `par_sort_by_key`, `par_sort_unstable`, `par_sort_unstable_by`, `par_sort_unstable_by_key` |
+| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`), `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `LinkedList`, `BinaryHeap`, `Option` and `Result`; `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_chunk_by`, `par_windows`; `par_lines`, `par_split_whitespace`, `par_chars`, `par_char_indices`, `par_bytes` on strings; `par_bridge()` on any sequential iterator |
+| Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `flatten`, `flatten_iter`, `copied`, `cloned`, `inspect`, `update`, `enumerate`, `zip`, `zip_eq`, `chain`, `chunks`, `rev`, `take`, `skip`, `step_by`, `map_init`, `map_with`, `fold`, `fold_with`, `try_fold`, `try_fold_with`, `with_min_len`, `with_cancel` |
+| Consumers | `for_each`, `for_each_init`, `for_each_with`, `reduce`, `reduce_with`, `sum`, `product`, `count`, `min`, `max`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `cmp`, `partial_cmp`, `eq`, `ne`, `collect`, `collect_into_vec`, `par_extend`, `unzip`, `partition` |
+| Early exit | `find_any`, `find_first`, `find_last`, `find_map_any`, `find_map_first`, `find_map_last`, `any`, `all`, `position_any`, `position_first`, `position_last`, `try_for_each`, `try_for_each_init`, `try_for_each_with`, `try_reduce`, `try_reduce_with` |
+| Sorting | `par_sort`, `par_sort_by`, `par_sort_by_key`, `par_sort_by_cached_key`, `par_sort_unstable`, `par_sort_unstable_by`, `par_sort_unstable_by_key` |
 
 Each thread runs its share of the chain as an ordinary sequential
 iterator, so the compiler inlines and vectorizes it like a hand-written
 loop. No consumer allocates except the ones that build a result
-(`collect`, `par_extend`, `unzip`, `partition`): once when the length is
-known, plus one buffer per thread after a `filter` or `flat_map`. (On
+(`collect`, `par_extend`, `unzip`, `partition`, `chunks`): once when the
+length is known, plus one buffer per thread after a `filter` or `flat_map`.
+Maps, sets, lists and heaps cannot be split in place, so the calling thread
+first gathers references to their items in a `Vec`. (On
 macOS, `par_bridge` also makes one small allocation, for its lock.)
 `collect` builds a
 `Vec`, `String`, `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`,
@@ -286,9 +307,11 @@ looma::with_max_threads(2, || looma::for_each_mut(&mut frame, shade));
 ### Scoped tasks
 
 For a few tasks of different types, or tasks discovered as you go,
-`scope` spawns closures that may borrow from the caller. This is the one
-API that allocates per task (each is boxed); for loops and recursive
-splits, `join` and the iterators stay faster.
+`scope` spawns closures that may borrow from the caller. Tasks go to the
+deque of the thread that spawns them, where idle threads steal them, so
+thousands of small tasks are fine, and so are scopes inside other parallel
+calls. This is the one API that allocates per task (each is boxed); for
+loops and recursive splits, `join` and the iterators stay faster.
 
 ```rust
 let (mut parsed, mut checked) = (None, false);
@@ -332,7 +355,11 @@ src/
 ├── iter/             parallel iterators
 │   ├── mod.rs        traits, consumers, early-exit search
 │   ├── sources.rs    slices, Vec, ranges, chunks, windows
+│   ├── collections.rs  maps, sets, deques, lists, heaps, Option, Result
+│   ├── text.rs       lines, words and characters of a string
+│   ├── chunk_by.rs   par_chunk_by
 │   ├── adapters.rs   map, filter, zip, take, skip, fold, with_min_len, ...
+│   ├── adapters/     inspect, flatten, chunks, try_fold, *_with
 │   ├── collect.rs    collect into collections, Result and Option; par_extend
 │   ├── sort.rs       par_sort_unstable
 │   └── sort/stable.rs  par_sort
@@ -349,6 +376,7 @@ src/
 │   ├── job.rs        type-erased stack job reference
 │   ├── stack_job.rs  stealable stack job for nested calls
 │   ├── stealing.rs   per-thread deques, help loop, nested join
+│   ├── task_scope.rs  tasks of a scope: spawning, backlog, completion
 │   ├── context.rs    current participant, current pool, thread budgets
 │   └── global.rs     global pool
 ├── sched/            scheduling policy
@@ -367,10 +395,9 @@ src/
 
 ## Limitations
 
-* **A focused iterator set.** The common sources, adapters and consumers
-  are there, but not all of rayon's: no `flatten`, `with_max_len` or
-  parallel iterators over maps and sets. [MIGRATION.md](MIGRATION.md)
-  lists what to write instead.
+* **Not all of rayon's iterators.** Most sources, adapters and consumers
+  are there, but not, for example, `with_max_len`, `interleave` or
+  `par_drain`. [MIGRATION.md](MIGRATION.md) lists what to write instead.
 * **`flat_map` splits the outer iterator only.** What one outer item
   expands to is processed on one thread.
 * **Compute only.** looma is for CPU-bound work. It has no async support
@@ -385,9 +412,7 @@ src/
   alone.
 * **A nested `broadcast`, or a call on a different pool** than the one
   running the enclosing closure, runs on the current thread.
-* **`scope` allocates.** Each spawned task is boxed, and threads waiting
-  for a long task sleep rather than steal other work. That includes pool
-  threads that joined another caller's scope: they stay until it ends.
+* **`scope` allocates.** Each spawned task is boxed.
 * **`reduce` must be associative and commutative**, because pieces are
   combined in whatever order threads finish. The deterministic variants
   only need associativity.
@@ -408,8 +433,8 @@ Pick looma when parallel calls are frequent and short (per-frame work,
 request handlers, simulation steps), when you need to know that a call
 does not allocate, when idle CPU matters, or when you want deterministic
 float reductions, thread budgets or cancellation. Pick rayon when you
-need its full iterator catalogue, parallel iterators over hash maps and
-other collections, or a scheduler that has been in production for years.
+need its full iterator catalogue, detached tasks (`rayon::spawn`), or a
+scheduler that has been in production for years.
 Large memory-bound loops and deep recursive `join` perform about the
 same on both. The two can live in one program; each keeps its own
 threads.
@@ -445,6 +470,9 @@ feature).
 * `tests/par_iter.rs`: parallel iterators against their sequential
   equivalents, early exit, cancellation, pool selection, and that owned
   items are dropped exactly once on every path.
+* `tests/iter_methods.rs`: the less common iterator methods, strings and
+  collections, each against the standard library's sequential version.
+* `tests/env.rs`: `LOOMA_NUM_THREADS`, in child processes.
 * `tests/sort.rs`: both sorts on random, ordered, nearly ordered, repetitive
   and lopsided inputs, items of many sizes, and comparisons that panic or contradict
   themselves.
@@ -461,7 +489,7 @@ feature).
   one pool, for looma and rayon.
 * `cargo +nightly miri test --all-features --lib --test correctness
   --test panics --test nested_join --test nested_loops --test features
-  --test par_iter --test properties --test scope --test sleep_release
+  --test par_iter --test iter_methods --test properties --test scope --test sleep_release
   --test busy_pool`: checks the unsafe code (stack jobs, stolen jobs,
   disjoint sub-slices, `UnsafeCell` protocols, stable merges). CI also runs the library's tests under Miri
   on Windows, where Miri checks the real `WaitOnAddress` calls; on Linux
@@ -473,6 +501,9 @@ feature).
   checks whole rounds with two and three threads, with a bounded number of
   preemptions, for workers that fall asleep before the round ends or are
   away helping another caller.
+* `scripts/bench-regression.py`: runs the benchmarks of the last release
+  and of the working tree in turns on one machine, and fails if one became
+  more than 25% slower. The nightly workflow runs it.
 * `cargo clippy --all-targets --all-features` with `clippy::pedantic` and
   `undocumented_unsafe_blocks` enabled in `Cargo.toml`.
 
