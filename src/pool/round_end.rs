@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::attendance::Place;
 use super::registry::Registry;
+use super::stealing;
 use crate::stats::IdleTimer;
 use crate::sync::SpinPolicy;
 
@@ -36,12 +37,25 @@ pub(super) enum Finish {
 /// They help run other participants' nested jobs until every participant has
 /// finished, so no stolen job of the round can still be running afterwards.
 impl Registry {
+    /// Runs a scope task left on participant `me`'s own deque, or else a job
+    /// of another participant. Returns `false` if there was none.
+    fn run_one(&self, me: usize) -> bool {
+        // Once its share is done, only tasks are left on its deque.
+        if let Some(task) = self.stealing.deque(me).pop() {
+            // SAFETY: a task just popped is live (its scope waits for it)
+            // and ours alone to run.
+            unsafe { stealing::run_stolen(task) };
+            return true;
+        }
+        self.stealing.run_one_stolen(me, &self.stats)
+    }
+
     pub(super) fn finish_as_worker(&self, me: usize, round: u32) -> Finish {
         if self.arrive(me) {
             return Finish::Last;
         }
         loop {
-            if self.stealing.run_one_stolen(me, &self.stats) {
+            if self.run_one(me) {
                 continue;
             }
             if self.stealing.all_finished() {
@@ -93,7 +107,7 @@ impl Registry {
             return Finish::Last;
         }
         loop {
-            if self.stealing.run_one_stolen(0, &self.stats) {
+            if self.run_one(0) {
                 continue;
             }
             if self.stealing.all_finished() {

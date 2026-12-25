@@ -21,6 +21,7 @@ mod registry;
 mod round_end;
 mod stack_job;
 mod stealing;
+pub(crate) mod task_scope;
 
 use core::fmt;
 use core::ops::Range;

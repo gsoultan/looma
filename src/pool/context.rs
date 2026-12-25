@@ -33,14 +33,57 @@ impl Participant {
     }
 }
 
+// `const` initialization and `Copy` payloads: no lazy init, no destructor
+// registration, no allocation.
+#[cfg(not(all(test, loom)))]
 thread_local! {
-    // `const` initialization and `Copy` payloads: no lazy init, no
-    // destructor registration, no allocation.
     static CURRENT: Cell<Option<Participant>> = const { Cell::new(None) };
     static MAX_THREADS: Cell<Option<NonZeroUsize>> = const { Cell::new(None) };
     /// The pool made current by the innermost `ThreadPool::install` on this
     /// thread, unless a parallel call was entered since.
     static INSTALLED: Cell<Option<NonNull<ThreadPool>>> = const { Cell::new(None) };
+}
+#[cfg(all(test, loom))]
+use loom_cells::{CURRENT, INSTALLED, MAX_THREADS};
+
+/// loom runs all threads of a model on one real thread, so the variables
+/// above must be loom's.
+#[cfg(all(test, loom))]
+mod loom_cells {
+    use super::{Cell, NonNull, NonZeroUsize, Participant, ThreadPool};
+
+    /// The part of `LocalKey<Cell<T>>` used here, which loom's key lacks.
+    pub(super) struct Local<T: 'static>(&'static loom::thread::LocalKey<Cell<T>>);
+
+    impl<T: Copy> Local<T> {
+        pub(super) fn get(&'static self) -> T {
+            self.0.with(Cell::get)
+        }
+
+        pub(super) fn set(&'static self, value: T) {
+            self.replace(value);
+        }
+
+        pub(super) fn replace(&'static self, value: T) -> T {
+            self.0.with(|cell| cell.replace(value))
+        }
+
+        pub(super) fn take(&'static self) -> T
+        where
+            T: Default,
+        {
+            self.replace(T::default())
+        }
+    }
+
+    loom::thread_local! {
+        static CURRENT_KEY: Cell<Option<Participant>> = Cell::new(None);
+        static MAX_THREADS_KEY: Cell<Option<NonZeroUsize>> = Cell::new(None);
+        static INSTALLED_KEY: Cell<Option<NonNull<ThreadPool>>> = Cell::new(None);
+    }
+    pub(super) static CURRENT: Local<Option<Participant>> = Local(&CURRENT_KEY);
+    pub(super) static MAX_THREADS: Local<Option<NonZeroUsize>> = Local(&MAX_THREADS_KEY);
+    pub(super) static INSTALLED: Local<Option<NonNull<ThreadPool>>> = Local(&INSTALLED_KEY);
 }
 
 /// Runs `f` with the pool that free functions and parallel iterators use on
