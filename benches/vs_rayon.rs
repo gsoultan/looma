@@ -186,6 +186,48 @@ fn batch(c: &mut Criterion) {
     group.finish();
 }
 
+/// About a microsecond of work, too little to pay for a wake-up of its own.
+fn small_task(seed: u64) {
+    black_box((0..black_box(1000)).fold(seed, |acc, x| acc.rotate_left(5) ^ x));
+}
+
+/// A scope whose tasks spawn two more tasks each, `depth` levels deep.
+macro_rules! task_tree {
+    ($name:ident, $scope:ty) => {
+        fn $name<'s>(scope: &$scope, depth: u32) {
+            small_task(u64::from(depth));
+            if depth > 0 {
+                scope.spawn(move |scope| $name(scope, depth - 1));
+                scope.spawn(move |scope| $name(scope, depth - 1));
+            }
+        }
+    };
+}
+task_tree!(rayon_tree, rayon::Scope<'s>);
+task_tree!(looma_tree, looma::Scope<'s>);
+
+fn scopes(c: &mut Criterion) {
+    let mut group = c.benchmark_group("scope");
+    for tasks in [64u64, 1_000, 10_000] {
+        group.throughput(Throughput::Elements(tasks));
+        group.bench_function(BenchmarkId::new("small_tasks/rayon", tasks), |b| {
+            b.iter(|| rayon::scope(|s| (0..tasks).for_each(|i| s.spawn(move |_| small_task(i)))));
+        });
+        group.bench_function(BenchmarkId::new("small_tasks/looma", tasks), |b| {
+            b.iter(|| looma::scope(|s| (0..tasks).for_each(|i| s.spawn(move |_| small_task(i)))));
+        });
+    }
+    let depth = 10;
+    group.throughput(Throughput::Elements((2 << depth) - 1));
+    group.bench_function("tree/rayon", |b| {
+        b.iter(|| rayon::scope(|s| rayon_tree(s, depth)));
+    });
+    group.bench_function("tree/looma", |b| {
+        b.iter(|| looma::scope(|s| looma_tree(s, depth)));
+    });
+    group.finish();
+}
+
 fn join(c: &mut Criterion) {
     let mut group = c.benchmark_group("join");
     let data: Vec<u64> = (0..2_000_000).collect();
@@ -656,6 +698,7 @@ criterion_group!(
     map_in_place,
     skewed,
     batch,
+    scopes,
     join,
     nested,
     iterators,
