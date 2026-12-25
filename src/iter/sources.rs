@@ -10,7 +10,7 @@ use core::ptr::NonNull;
 use core::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
+use super::{ChunkBy, IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
 
 /// `par_iter()` for anything whose shared reference converts into a
 /// parallel iterator: slices, `Vec`s, arrays.
@@ -107,6 +107,22 @@ pub trait ParallelSlice<T: Sync> {
     ///
     /// Panics if `size` is 0.
     fn par_windows(&self, size: usize) -> Windows<'_, T>;
+
+    /// Returns a parallel iterator over the longest runs of neighbours that
+    /// `together(a, b)` holds for, like [`slice::chunk_by`].
+    ///
+    /// Several threads look for the borders between runs, so `together` may
+    /// be called twice for the same pair of neighbours.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let runs: Vec<&[i32]> = [1, 1, 2, 3, 3, 3].par_chunk_by(|a, b| a == b).collect();
+    /// assert_eq!(runs, [&[1, 1][..], &[2], &[3, 3, 3]]);
+    /// ```
+    fn par_chunk_by<P>(&self, together: P) -> ChunkBy<'_, T, P>
+    where
+        P: Fn(&T, &T) -> bool + Sync;
 }
 
 impl<T: Sync> ParallelSlice<T> for [T] {
@@ -129,6 +145,13 @@ impl<T: Sync> ParallelSlice<T> for [T] {
     fn par_windows(&self, size: usize) -> Windows<'_, T> {
         assert!(size != 0, "window size must not be zero");
         Windows { slice: self, size }
+    }
+
+    fn par_chunk_by<P>(&self, together: P) -> ChunkBy<'_, T, P>
+    where
+        P: Fn(&T, &T) -> bool + Sync,
+    {
+        ChunkBy::new(self, together)
     }
 }
 
@@ -201,6 +224,26 @@ pub trait ParallelSliceMut<T: Send> {
         self.par_sort_by(|a, b| key(a).cmp(&key(b)));
     }
 
+    /// Sorts the slice in parallel by a key, keeping equal items in their
+    /// order, and calls `key` only once per item.
+    ///
+    /// Use it when computing the key takes longer than moving an item. Like
+    /// [`slice::sort_by_cached_key`], this allocates a list of the keys. The
+    /// keys are computed and sorted in parallel; moving the items to their
+    /// places is sequential.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut values = [10, 9, 100, 1];
+    /// values.par_sort_by_cached_key(|x| x.to_string());
+    /// assert_eq!(values, [1, 10, 100, 9]);
+    /// ```
+    fn par_sort_by_cached_key<K, F>(&mut self, key: F)
+    where
+        K: Ord + Send,
+        F: Fn(&T) -> K + Sync;
+
     /// Sorts the slice in parallel without keeping equal items in order.
     ///
     /// Allocation-free: the slice is split at its median and both halves
@@ -261,6 +304,14 @@ impl<T: Send> ParallelSliceMut<T> for [T] {
         F: Fn(&T, &T) -> core::cmp::Ordering + Sync,
     {
         super::sort::stable(self, &compare);
+    }
+
+    fn par_sort_by_cached_key<K, F>(&mut self, key: F)
+    where
+        K: Ord + Send,
+        F: Fn(&T) -> K + Sync,
+    {
+        super::sort::by_cached_key(self, &key);
     }
 
     fn par_sort_unstable_by<F>(&mut self, compare: F)
