@@ -160,11 +160,11 @@ looma 0.3.1, looma 0.4.0 and rayon (medians of 3 to 151 rounds):
 | `String`, 1M | unstable | 75.1 ms | 53.4 ms | 40.9 ms | **1.31x faster** |
 | | stable | 155 ms | 109 ms | 103 ms | tie |
 
-Since 0.4.0 both sorts are faster on the inputs where rayon 1.12 was still
+In 0.4.1 both sorts are faster on the inputs where rayon 1.12 was still
 level or ahead. A later run on the same kind of VM, medians of 9 to 301
 rounds that alternated between the three:
 
-| Input, stable sort | looma 0.4.0 | rayon | looma | looma vs rayon |
+| Input, stable sort | looma 0.4.0 | rayon | looma 0.4.1 | looma vs rayon |
 |---|---:|---:|---:|---:|
 | random `u64`, 10M | 138 ms | 208 ms | 118 ms | **1.76x faster** |
 | 32-byte items, 2M | 63.5 ms | 67.5 ms | 58.6 ms | **1.15x faster** |
@@ -178,7 +178,7 @@ The stable sort now merges back and forth between the slice and its buffer,
 which moves each item once per round instead of twice, and sorts large items
 by reference first.
 
-| Input, unstable sort | rayon | looma | looma vs rayon |
+| Input, unstable sort | rayon | looma 0.4.1 | looma vs rayon |
 |---|---:|---:|---:|
 | 10M sorted `u64`, 0.01% of pairs swapped | 39.0 ms | 30.4 ms | **1.28x faster** |
 | the same, 0.1% | 37.4 ms | 27.1 ms | **1.38x faster** |
