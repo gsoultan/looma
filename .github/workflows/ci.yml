@@ -93,7 +93,7 @@ jobs:
         with:
           toolchain: nightly
           components: miri
-      - run: cargo miri test --all-features --lib --test correctness --test panics --test nested_join --test nested_loops --test features --test par_iter --test properties --test scope --test sleep_release --test busy_pool
+      - run: cargo miri test --all-features --lib --test correctness --test panics --test nested_join --test nested_loops --test features --test par_iter --test iter_methods --test properties --test scope --test sleep_release --test busy_pool
 
   # looma must build from the standard library alone.
   no-deps:

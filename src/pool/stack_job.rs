@@ -7,22 +7,31 @@ use std::thread;
 
 use crate::sync::atomic::{AtomicBool, Ordering};
 
-/// The type-erased head of a [`StackJob`]; deques store pointers to it.
+/// The party of jobs that belong to the round rather than to a guest.
+pub(super) const ROUND: usize = usize::MAX;
+
+/// The type-erased head of a [`StackJob`] or of a scope's task (see
+/// [`TaskScope`](super::task_scope::TaskScope)); deques store pointers to it.
 #[repr(C)]
 pub(crate) struct JobHeader {
     execute: unsafe fn(*const JobHeader),
     /// The guest's party the job belongs to (see
-    /// [`Guests`](super::guests::Guests)); unused for a round's jobs.
+    /// [`Guests`](super::guests::Guests)), or [`ROUND`].
     party: usize,
 }
 
 impl JobHeader {
+    /// `execute` gets the pointer passed to [`JobHeader::execute`].
+    pub(super) fn new(execute: unsafe fn(*const Self), party: usize) -> Self {
+        Self { execute, party }
+    }
+
     /// Runs the job this header belongs to.
     ///
     /// # Safety
     ///
-    /// `this` must point to the header of a live `StackJob` that has not
-    /// been executed yet, and no other thread may execute it.
+    /// `this` must point to the header of a live job that has not been
+    /// executed yet, and no other thread may execute it.
     pub(crate) unsafe fn execute(this: *const Self) {
         // SAFETY: `this` is valid per the caller's contract.
         unsafe { ((*this).execute)(this) }

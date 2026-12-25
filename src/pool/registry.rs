@@ -3,6 +3,7 @@
 
 use std::any::Any;
 use std::cell::UnsafeCell;
+use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Instant;
@@ -14,7 +15,8 @@ use super::guest_call::GuestMember;
 use super::guests::Guests;
 use super::job::JobRef;
 use super::round_end::Finish;
-use super::stealing::{self, RoundMember, Stealing};
+use super::stack_job::{JobHeader, ROUND};
+use super::stealing::{self, Backlog, Member, RoundMember, Stealing};
 use crate::sched::{JobDeque, StealRange};
 use crate::stats::{Counters, IdleTimer, Stats};
 use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
@@ -199,7 +201,7 @@ impl Registry {
     }
 
     /// The deque on which the thread with index `me` offers nested jobs.
-    fn deque(&self, me: usize) -> &JobDeque<super::stack_job::JobHeader> {
+    fn deque(&self, me: usize) -> &JobDeque<JobHeader> {
         match me.checked_sub(self.participants()) {
             None => self.stealing.deque(me),
             Some(lane) => self.guests.deque(lane),
@@ -224,25 +226,126 @@ impl Registry {
         RB: Send,
     {
         match me.checked_sub(self.participants()) {
-            None => {
-                let member = RoundMember {
-                    stealing: &self.stealing,
-                    me,
-                    stats: &self.stats,
-                };
-                stealing::join(&member, self.spin, a, b)
-            }
+            None => stealing::join(&self.round_member(me), self.spin, a, b),
             Some(lane) => stealing::join(&GuestMember::new(self, lane), self.spin, a, b),
+        }
+    }
+
+    fn round_member(&self, me: usize) -> RoundMember<'_> {
+        RoundMember {
+            stealing: &self.stealing,
+            me,
+            stats: &self.stats,
+        }
+    }
+
+    /// The party whose jobs the thread with index `me` may offer: that of
+    /// the guest's call it takes part in, or [`ROUND`].
+    pub(super) fn party_of(&self, me: usize) -> usize {
+        match me.checked_sub(self.participants()) {
+            None => ROUND,
+            Some(lane) => self.guests.party_of(lane),
+        }
+    }
+
+    /// The index of the current thread if it may offer jobs of `party`.
+    fn index_in(&self, party: usize) -> Option<usize> {
+        context::current()
+            .filter(|participant| participant.is_in(self))
+            .map(|participant| participant.index)
+            .filter(|&me| self.party_of(me) == party)
+    }
+
+    /// Offers `task`, which belongs to `party`, on the deque of the current
+    /// thread. Returns `false` if the deque is full or the thread does not
+    /// take part in `party`.
+    pub(super) fn offer_task(&self, party: usize, task: *const JobHeader) -> bool {
+        let Some(me) = self.index_in(party) else {
+            return false;
+        };
+        let offered = self.deque(me).push(task);
+        if offered {
+            self.announce_tasks(me);
+        }
+        offered
+    }
+
+    /// Like [`offer_task`](Self::offer_task) for up to `limit` tasks from
+    /// the front of `tasks`, as far as there is room. Returns `false` if it
+    /// took none.
+    pub(super) fn offer_tasks(
+        &self,
+        party: usize,
+        tasks: &mut VecDeque<*const JobHeader>,
+        limit: usize,
+    ) -> bool {
+        let Some(me) = self.index_in(party) else {
+            return false;
+        };
+        let deque = self.deque(me);
+        let offered = tasks
+            .iter()
+            .take(limit)
+            .take_while(|&&task| deque.push(task))
+            .count();
+        tasks.drain(..offered);
+        if offered > 0 {
+            self.announce_tasks(me);
+        }
+        offered > 0
+    }
+
+    fn announce_tasks(&self, me: usize) {
+        match me.checked_sub(self.participants()) {
+            None => self.round_member(me).announce_job(),
+            Some(lane) => GuestMember::new(self, lane).announce_job(),
+        }
+    }
+
+    /// Whether the current thread takes part in `party` and has nothing left
+    /// on its deque.
+    pub(super) fn needs_tasks(&self, party: usize) -> bool {
+        self.index_in(party)
+            .is_some_and(|me| !self.deque(me).has_entries())
+    }
+
+    /// Wakes the threads of `party` that wait for a job, after something
+    /// they wait for has changed.
+    pub(super) fn notify(&self, party: usize) {
+        if party == ROUND {
+            self.stealing.wake_sleepers();
+        } else {
+            self.guests.activity(party).notify_sleepers();
+        }
+    }
+
+    /// Position of the deque of the thread with index `me`, for
+    /// [`help_until`](Self::help_until).
+    pub(super) fn mark(&self, me: usize) -> isize {
+        self.deque(me).mark()
+    }
+
+    /// Runs jobs as the thread with index `me` until `done()`; see
+    /// [`stealing::help_until`].
+    pub(super) fn help_until(
+        &self,
+        me: usize,
+        mark: isize,
+        done: impl Fn() -> bool,
+        backlog: &impl Backlog,
+    ) {
+        match me.checked_sub(self.participants()) {
+            None => stealing::help_until(&self.round_member(me), self.spin, mark, done, backlog),
+            Some(lane) => {
+                let member = GuestMember::new(self, lane);
+                stealing::help_until(&member, self.spin, mark, done, backlog);
+            }
         }
     }
 
     /// The participants on the same NUMA node as `index`.
     pub(crate) fn node_peers(&self, index: usize) -> core::ops::Range<usize> {
         self.nodes.peers(index)
-    }
-
-    pub(crate) fn spin(&self) -> SpinPolicy {
-        self.spin
     }
 
     /// Asks the workers to exit. They do so once they observe the signal.
@@ -651,6 +754,69 @@ mod loom_tests {
                     pool.registry().join(me, || taken.wait(), || taken.notify());
                 }
             });
+        });
+    }
+
+    /// Spawns `tasks` that spawn one task each, then calls `op`, and checks
+    /// that all of them have run at the end.
+    fn check_scope(pool: &ThreadPool, tasks: usize, op: impl FnOnce() + Send) {
+        let ran = AtomicUsize::new(0);
+        pool.scope(|s| {
+            for _ in 0..tasks {
+                s.spawn(|s| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                    s.spawn(|_| {
+                        ran.fetch_add(1, Ordering::Relaxed);
+                    });
+                });
+            }
+            op();
+        });
+        assert_eq!(ran.load(Ordering::Relaxed), 2 * tasks);
+    }
+
+    /// The scope's thread and the worker sleep as soon as they find nothing,
+    /// so a task that nobody hears of would be a deadlock, and so would the
+    /// end of the last one.
+    #[test]
+    fn a_scope_in_a_round_runs_every_task() {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(2);
+        model.max_branches = 10_000;
+        model.check(|| {
+            let registry = Arc::new(Registry::new(2, NO_SPIN, Groups::single(2)));
+            let pool = ThreadPool {
+                registry: Arc::clone(&registry),
+                workers: Vec::new(),
+            };
+            let worker = {
+                let registry = Arc::clone(&registry);
+                thread::spawn(move || registry.worker_main(1))
+            };
+            check_scope(&pool, 2, || ());
+            // Asks the worker to exit.
+            drop(pool);
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_guests_scope_runs_every_task() {
+        check_guest(1, |pool, _| check_scope(pool, 2, || ()));
+    }
+
+    /// The deque holds two tasks, so the third goes through the backlog.
+    #[test]
+    fn a_scope_runs_the_tasks_in_its_backlog() {
+        check_guest(0, |pool, _| check_scope(pool, 3, || ()));
+    }
+
+    /// The pool wants the worker back while it runs the guest's tasks, so it
+    /// may have to return one to the scope.
+    #[test]
+    fn a_worker_may_hand_back_a_guests_task() {
+        check_guest(1, |pool, _| {
+            check_scope(pool, 1, || run_round_that_workers_may_miss(pool, 2, false));
         });
     }
 

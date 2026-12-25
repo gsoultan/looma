@@ -6,6 +6,42 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Iterator methods that rayon has and looma did not: `map_with`,
+  `for_each_with`, `fold_with`, `try_fold`, `try_fold_with`,
+  `try_for_each_init`, `try_for_each_with`, `try_reduce_with`, `reduce_with`,
+  `inspect`, `update`, `flatten`, `flatten_iter`, `chunks`, `zip_eq`,
+  `find_last`, `find_map_last`, `position_last`, `cmp`, `partial_cmp`, `eq`
+  and `ne`; `par_chunk_by` and `par_sort_by_cached_key` on slices.
+- Parallel iterators over text: `par_lines`, `par_split_whitespace`,
+  `par_chars`, `par_char_indices` and `par_bytes`, in the new trait
+  `ParallelString`.
+- `par_iter`, `par_iter_mut` and `into_par_iter` on `HashMap`, `BTreeMap`,
+  `HashSet`, `BTreeSet`, `VecDeque`, `LinkedList`, `BinaryHeap` and `Option`
+  (sets and heaps without `par_iter_mut`), and `into_par_iter` on arrays and
+  `Result`.
+- The environment variable `LOOMA_NUM_THREADS` sets the default number of
+  threads. A number set in the program wins.
+
+### Changed
+
+- `scope` is 3 to 6 times as fast with many small tasks, and now faster than
+  rayon's in every case measured (it was 2.5 to 4.3 times slower). Tasks go
+  to the work-stealing deques instead of one queue with a lock.
+- A `scope` inside another parallel call now runs its tasks on several
+  threads. It used to run them on the thread that opened it.
+- Scope tasks no longer run in the order in which they were spawned: a
+  thread starts with its latest task, and thieves take the oldest. No order
+  was promised before either.
+- `fold` starts folding a piece only when its result is asked for, so a
+  consumer that stopped early drops the rest without folding it.
+
+### Internal
+
+- The nightly workflow compares the benchmarks with the last release and
+  fails if one became more than 25% slower (`scripts/bench-regression.py`).
+
 ## [0.4.1] - 2026-12-24
 
 ### Changed
