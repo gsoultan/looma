@@ -40,8 +40,12 @@ impl Registry {
     /// Runs a scope task left on participant `me`'s own deque, or else a job
     /// of another participant. Returns `false` if there was none.
     fn run_one(&self, me: usize) -> bool {
-        // Once its share is done, only tasks are left on its deque.
-        if let Some(task) = self.stealing.deque(me).pop() {
+        // Once its share is done, only tasks are left on its deque. Looking
+        // first is cheaper than a `pop`, and nearly always enough.
+        let own = self.stealing.deque(me);
+        if own.has_entries()
+            && let Some(task) = own.pop()
+        {
             // SAFETY: a task just popped is live (its scope waits for it)
             // and ours alone to run.
             unsafe { stealing::run_stolen(task) };
