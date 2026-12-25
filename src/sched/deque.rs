@@ -99,6 +99,19 @@ impl<T> JobDeque<T> {
         won.then_some(job)
     }
 
+    /// The position of the next [`push`](Self::push). Owner only.
+    #[inline]
+    pub(crate) fn mark(&self) -> isize {
+        self.bottom.load(Ordering::Relaxed)
+    }
+
+    /// [`pop`](Self::pop), but only takes entries pushed since `mark` was
+    /// [taken](Self::mark). Owner only.
+    #[inline]
+    pub(crate) fn pop_since(&self, mark: isize) -> Option<*const T> {
+        if self.mark() > mark { self.pop() } else { None }
+    }
+
     /// Steals the oldest entry. Any thread.
     #[inline]
     pub(crate) fn steal(&self) -> Steal<T> {
@@ -159,6 +172,24 @@ mod tests {
         assert_eq!(deque.pop(), Some(p(3)));
         assert_eq!(deque.pop(), Some(p(2)));
         assert!(!deque.has_entries());
+    }
+
+    #[test]
+    fn pop_since_leaves_older_entries() {
+        let deque = JobDeque::with_capacity(4);
+        assert!(deque.push(p(1)));
+        let mark = deque.mark();
+        assert_eq!(deque.pop_since(mark), None);
+        assert!(deque.push(p(2)));
+        assert_eq!(deque.pop_since(mark), Some(p(2)));
+        assert_eq!(deque.pop_since(mark), None);
+        // A thief that takes everything does not move the mark.
+        assert!(deque.push(p(3)));
+        assert_eq!(deque.steal(), Steal::Success(p(1)));
+        assert_eq!(deque.steal(), Steal::Success(p(3)));
+        assert_eq!(deque.pop_since(mark), None);
+        assert!(deque.push(p(4)));
+        assert_eq!(deque.pop_since(mark), Some(p(4)));
     }
 
     #[test]

@@ -86,6 +86,11 @@
 //! # Ok::<(), looma::BuildError>(())
 //! ```
 //!
+//! Without a builder, the number of threads is the number of cores the
+//! process may use. Set the environment variable `LOOMA_NUM_THREADS` to
+//! change it for one run: `LOOMA_NUM_THREADS=4 cargo run`. A program that
+//! calls [`ThreadPoolBuilder::num_threads`] keeps its own number.
+//!
 //! ## Choosing an operation
 //!
 //! | Goal | Use |
@@ -224,7 +229,7 @@ pub mod prelude {
     pub use crate::iter::{
         FromParallelIterator, IndexedParallelIterator, IntoParallelIterator,
         IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelBridge, ParallelExtend,
-        ParallelIterator, ParallelSlice, ParallelSliceMut,
+        ParallelIterator, ParallelSlice, ParallelSliceMut, ParallelString,
     };
 }
 pub use pool::{BuildError, ThreadPool, ThreadPoolBuilder, with_max_threads};

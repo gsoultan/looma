@@ -7,10 +7,53 @@
 //! sequential adapter from `core::iter`, so a whole chain compiles down to
 //! one ordinary loop per piece.
 
+mod chunks;
+mod flatten;
+mod inspect;
+mod try_fold;
+mod with;
+
 use core::ops::Range;
+
+pub use chunks::ItemChunks;
+pub use flatten::{Flatten, FlattenIter};
+pub use inspect::{Inspect, Update};
+pub use try_fold::{TryFold, TryFoldWith};
+pub(super) use with::Prototype;
+pub use with::{FoldWith, MapWith};
 
 use super::{IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
 use crate::CancelToken;
+
+/// The methods of [`ParallelIterator`] that adapters with one item of work
+/// per base index pass on to the field `base`.
+macro_rules! forward_len {
+    () => {
+        fn base_len(&self, _: Internal) -> usize {
+            self.base.base_len(Internal)
+        }
+
+        fn min_len(&self, _: Internal) -> usize {
+            self.base.min_len(Internal)
+        }
+    };
+}
+
+/// The methods of [`IndexedParallelIterator`] that shorten an iterator,
+/// passed on to the field `base`.
+macro_rules! forward_cuts {
+    () => {
+        fn truncate(&mut self, _: Internal, len: usize) {
+            self.base.truncate(Internal, len);
+        }
+
+        fn advance(&mut self, _: Internal, n: usize) {
+            self.base.advance(Internal, n);
+        }
+    };
+}
+
+use {forward_cuts, forward_len};
 
 /// Items yielded between two checks of the token by [`WithCancel`].
 const CANCEL_CHECK_INTERVAL: u32 = 64;
@@ -37,13 +80,7 @@ where
     type Item = R;
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
         // SAFETY: forwarded from our caller.
@@ -60,13 +97,7 @@ where
     I: IndexedParallelIterator,
     F: Fn(I::Item) -> R + Sync,
 {
-    fn truncate(&mut self, _: Internal, len: usize) {
-        self.base.truncate(Internal, len);
-    }
-
-    fn advance(&mut self, _: Internal, n: usize) {
-        self.base.advance(Internal, n);
-    }
+    forward_cuts!();
 
     unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
         // SAFETY: forwarded from our caller.
@@ -98,13 +129,7 @@ where
     type Item = R;
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
         let mut state = (self.init)();
@@ -125,13 +150,7 @@ where
     Init: Fn() -> S + Sync,
     F: Fn(&mut S, I::Item) -> R + Sync,
 {
-    fn truncate(&mut self, _: Internal, len: usize) {
-        self.base.truncate(Internal, len);
-    }
-
-    fn advance(&mut self, _: Internal, n: usize) {
-        self.base.advance(Internal, n);
-    }
+    forward_cuts!();
 
     unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
         let mut state = (self.init)();
@@ -163,23 +182,19 @@ where
 {
     type Item = T;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
         // SAFETY: forwarded from our caller.
         let items = unsafe { self.base.piece(Internal, range) };
-        core::iter::once(items.fold((self.identity)(), &self.op))
+        // Lazy, so that a consumer that has stopped can drop the items unfolded.
+        core::iter::once_with(move || items.fold((self.identity)(), &self.op))
     }
 
     fn into_seq(self, _: Internal) -> impl Iterator<Item = T> {
-        let items = self.base.into_seq(Internal);
-        core::iter::once(items.fold((self.identity)(), self.op))
+        let Self { base, identity, op } = self;
+        let items = base.into_seq(Internal);
+        core::iter::once_with(move || items.fold(identity(), op))
     }
 }
 
@@ -204,13 +219,7 @@ where
 {
     type Item = I::Item;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         // SAFETY: forwarded from our caller.
@@ -243,13 +252,7 @@ where
 {
     type Item = R;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R> {
         // SAFETY: forwarded from our caller.
@@ -282,13 +285,7 @@ where
     type Item = T;
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
         // SAFETY: forwarded from our caller.
@@ -305,13 +302,7 @@ where
     I: IndexedParallelIterator<Item = &'a T>,
     T: Copy + 'a,
 {
-    fn truncate(&mut self, _: Internal, len: usize) {
-        self.base.truncate(Internal, len);
-    }
-
-    fn advance(&mut self, _: Internal, n: usize) {
-        self.base.advance(Internal, n);
-    }
+    forward_cuts!();
 
     unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
         // SAFETY: forwarded from our caller.
@@ -340,13 +331,7 @@ where
     type Item = T;
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
         // SAFETY: forwarded from our caller.
@@ -363,13 +348,7 @@ where
     I: IndexedParallelIterator<Item = &'a T>,
     T: Clone + 'a,
 {
-    fn truncate(&mut self, _: Internal, len: usize) {
-        self.base.truncate(Internal, len);
-    }
-
-    fn advance(&mut self, _: Internal, n: usize) {
-        self.base.advance(Internal, n);
-    }
+    forward_cuts!();
 
     unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = T> {
         // SAFETY: forwarded from our caller.
@@ -401,13 +380,7 @@ impl<I: IndexedParallelIterator> ParallelIterator for Enumerate<I> {
     type Item = (usize, I::Item);
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(
         &self,
@@ -564,13 +537,7 @@ impl<I: IndexedParallelIterator> ParallelIterator for MinLen<I> {
 }
 
 impl<I: IndexedParallelIterator> IndexedParallelIterator for MinLen<I> {
-    fn truncate(&mut self, _: Internal, len: usize) {
-        self.base.truncate(Internal, len);
-    }
-
-    fn advance(&mut self, _: Internal, n: usize) {
-        self.base.advance(Internal, n);
-    }
+    forward_cuts!();
 
     unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         // SAFETY: forwarded from our caller.
@@ -596,13 +563,7 @@ impl<I: IndexedParallelIterator> ParallelIterator for Take<I> {
     type Item = I::Item;
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         // SAFETY: forwarded from our caller.
@@ -615,13 +576,7 @@ impl<I: IndexedParallelIterator> ParallelIterator for Take<I> {
 }
 
 impl<I: IndexedParallelIterator> IndexedParallelIterator for Take<I> {
-    fn truncate(&mut self, _: Internal, len: usize) {
-        self.base.truncate(Internal, len);
-    }
-
-    fn advance(&mut self, _: Internal, n: usize) {
-        self.base.advance(Internal, n);
-    }
+    forward_cuts!();
 
     unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         // SAFETY: forwarded from our caller.
@@ -647,13 +602,7 @@ impl<I: IndexedParallelIterator> ParallelIterator for Skip<I> {
     type Item = I::Item;
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         // SAFETY: forwarded from our caller.
@@ -666,13 +615,7 @@ impl<I: IndexedParallelIterator> ParallelIterator for Skip<I> {
 }
 
 impl<I: IndexedParallelIterator> IndexedParallelIterator for Skip<I> {
-    fn truncate(&mut self, _: Internal, len: usize) {
-        self.base.truncate(Internal, len);
-    }
-
-    fn advance(&mut self, _: Internal, n: usize) {
-        self.base.advance(Internal, n);
-    }
+    forward_cuts!();
 
     unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         // SAFETY: forwarded from our caller.
@@ -786,13 +729,7 @@ impl<I: IndexedParallelIterator> ParallelIterator for Rev<I> {
     type Item = I::Item;
     const EXACT: bool = I::EXACT;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         // SAFETY: mirroring keeps ranges in bounds and disjoint; otherwise
@@ -994,13 +931,7 @@ where
 {
     type Item = R::Item;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R::Item> {
         // SAFETY: forwarded from our caller.
@@ -1037,13 +968,7 @@ where
 {
     type Item = R::Item;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = R::Item> {
         // SAFETY: forwarded from our caller.
@@ -1072,13 +997,7 @@ impl<'t, I> WithCancel<'t, I> {
 impl<I: ParallelIterator> ParallelIterator for WithCancel<'_, I> {
     type Item = I::Item;
 
-    fn base_len(&self, _: Internal) -> usize {
-        self.base.base_len(Internal)
-    }
-
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal)
-    }
+    forward_len!();
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
         UntilCancelled {
