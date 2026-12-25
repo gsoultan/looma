@@ -22,7 +22,8 @@
 //! ## How it differs from rayon
 //!
 //! A looma parallel iterator is a *source* with a known number of base
-//! items (a slice, a `Vec`, a range, or chunks of a slice) plus a chain of
+//! items (a slice, a `Vec`, a range, chunks of a slice or the bytes of a
+//! string) plus a chain of
 //! adapters. Consumers hand contiguous pieces of the source to the pool's
 //! loop scheduler, and each piece runs as an ordinary sequential
 //! [`Iterator`], fully inlined. There are no boxed jobs and no recursive
@@ -34,11 +35,17 @@
 //! [`filter_map`](ParallelIterator::filter_map),
 //! [`copied`](ParallelIterator::copied), [`cloned`](ParallelIterator::cloned),
 //! [`flat_map`](ParallelIterator::flat_map),
+//! [`flatten`](ParallelIterator::flatten),
 //! [`chain`](ParallelIterator::chain), [`fold`](ParallelIterator::fold),
+//! [`try_fold`](ParallelIterator::try_fold),
 //! [`map_init`](ParallelIterator::map_init),
+//! [`map_with`](ParallelIterator::map_with),
+//! [`inspect`](ParallelIterator::inspect),
+//! [`update`](ParallelIterator::update),
 //! [`with_cancel`](ParallelIterator::with_cancel),
 //! [`enumerate`](IndexedParallelIterator::enumerate),
 //! [`zip`](IndexedParallelIterator::zip),
+//! [`chunks`](IndexedParallelIterator::chunks),
 //! [`rev`](IndexedParallelIterator::rev),
 //! [`take`](IndexedParallelIterator::take),
 //! [`skip`](IndexedParallelIterator::skip) and
@@ -54,24 +61,31 @@
 
 mod adapters;
 mod bridge;
+mod chunk_by;
 mod collect;
+mod collections;
 mod sort;
 mod sources;
+mod text;
 
 use core::iter::{Product, Sum};
 use core::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use adapters::Prototype;
 pub use adapters::{
-    Chain, Cloned, Copied, Enumerate, Filter, FilterMap, FlatMap, FlatMapIter, Fold, Map, MapInit,
-    MinLen, Rev, Skip, StepBy, Take, WithCancel, Zip,
+    Chain, Cloned, Copied, Enumerate, Filter, FilterMap, FlatMap, FlatMapIter, Flatten,
+    FlattenIter, Fold, FoldWith, Inspect, ItemChunks, Map, MapInit, MapWith, MinLen, Rev, Skip,
+    StepBy, Take, TryFold, TryFoldWith, Update, WithCancel, Zip,
 };
 pub use bridge::{IterBridge, ParallelBridge};
+pub use chunk_by::ChunkBy;
 pub use collect::{FromParallelIterator, ParallelExtend};
 pub use sources::{
     Chunks, ChunksMut, IntoIter, IntoParallelRefIterator, IntoParallelRefMutIterator, Iter,
     IterMut, ParallelSlice, ParallelSliceMut, RangeIter, Windows,
 };
+pub use text::{CharIndices, Chars, Lines, ParallelString, SplitWhitespace};
 
 use crate::CancelToken;
 use crate::pool;
@@ -95,8 +109,23 @@ const SEARCH_BLOCK: usize = 64;
 
 /// Conversion into a [`ParallelIterator`].
 ///
-/// Implemented for `Vec<T>`, `&[T]`, `&mut [T]`, `&Vec<T>`, `&mut Vec<T>`,
-/// ranges of integers, and every parallel iterator itself.
+/// Implemented for slices, arrays, `Vec`, ranges of integers, the standard
+/// library's maps, sets, deques, lists and heaps, `Option` and `Result`, by
+/// value and by reference where that makes sense, and for every parallel
+/// iterator itself.
+///
+/// ```
+/// use looma::prelude::*;
+/// use std::collections::HashMap;
+///
+/// let mut stock = HashMap::from([("bolts", 40), ("nuts", 7), ("gears", 0)]);
+/// stock.par_iter_mut().for_each(|(_, count)| *count += 1);
+/// assert_eq!(stock.par_iter().map(|(_, count)| count).sum::<i32>(), 50);
+/// ```
+///
+/// Slices, arrays by reference, `Vec`s, deques and ranges are split between
+/// the threads as they are. For the others, the calling thread first gathers
+/// the items, or references to them, into a `Vec`.
 pub trait IntoParallelIterator {
     /// The parallel iterator produced.
     type Iter: ParallelIterator<Item = Self::Item>;
@@ -260,6 +289,92 @@ pub trait ParallelIterator: Sized + Sync {
         self.map_init(init, f).for_each(|()| {});
     }
 
+    /// Transforms every item with `f`, which also gets mutable access to a
+    /// clone of `init`.
+    ///
+    /// Like [`map_init`](Self::map_init), with a value to clone instead of a
+    /// function: `init` is cloned once per piece of work.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let sizes: Vec<usize> = (0..4usize)
+    ///     .into_par_iter()
+    ///     .map_with(Vec::new(), |scratch, n| {
+    ///         scratch.clear();
+    ///         scratch.resize(n * n, 0u8);
+    ///         scratch.len()
+    ///     })
+    ///     .collect();
+    /// assert_eq!(sizes, [0, 1, 4, 9]);
+    /// ```
+    fn map_with<T, F, R>(self, init: T, f: F) -> MapWith<Self, T, F>
+    where
+        T: Send + Clone,
+        F: Fn(&mut T, Self::Item) -> R + Sync,
+    {
+        MapWith::new(self, init, f)
+    }
+
+    /// Calls `f` on every item with mutable access to a clone of `init`,
+    /// which is cloned once per piece of work. Handy for channels:
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let (sender, receiver) = std::sync::mpsc::channel();
+    /// (0..100u32).into_par_iter().for_each_with(sender, |sender, x| {
+    ///     sender.send(x).unwrap();
+    /// });
+    /// assert_eq!(receiver.iter().sum::<u32>(), 4950);
+    /// ```
+    fn for_each_with<T, F>(self, init: T, f: F)
+    where
+        T: Send + Clone,
+        F: Fn(&mut T, Self::Item) + Sync,
+    {
+        self.map_with(init, f).for_each(|()| {});
+    }
+
+    /// Calls `f` on a reference to every item, then passes the item on.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    ///
+    /// let seen = AtomicUsize::new(0);
+    /// let even = (0..100u32)
+    ///     .into_par_iter()
+    ///     .inspect(|_| {
+    ///         seen.fetch_add(1, Ordering::Relaxed);
+    ///     })
+    ///     .filter(|x| x % 2 == 0)
+    ///     .count();
+    /// assert_eq!((seen.into_inner(), even), (100, 50));
+    /// ```
+    fn inspect<F>(self, f: F) -> Inspect<Self, F>
+    where
+        F: Fn(&Self::Item) + Sync,
+    {
+        Inspect::new(self, f)
+    }
+
+    /// Changes every item in place with `f` before passing it on.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let rows = vec![vec![3, 1, 2], vec![9, 8]];
+    /// let sorted: Vec<Vec<i32>> = rows.into_par_iter().update(|row| row.sort()).collect();
+    /// assert_eq!(sorted, [vec![1, 2, 3], vec![8, 9]]);
+    /// ```
+    fn update<F>(self, f: F) -> Update<Self, F>
+    where
+        F: Fn(&mut Self::Item) + Sync,
+    {
+        Update::new(self, f)
+    }
+
     /// Folds the items of each piece of work into an accumulator that
     /// starts at `identity()`, and yields the accumulators.
     ///
@@ -285,6 +400,59 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(T, Self::Item) -> T + Sync,
     {
         Fold::new(self, identity, fold)
+    }
+
+    /// Like [`fold`](Self::fold), with an accumulator that starts as a clone
+    /// of `init`.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let sum: u32 = (1..=10u32).into_par_iter().fold_with(0, |sum, x| sum + x).sum();
+    /// assert_eq!(sum, 55);
+    /// ```
+    fn fold_with<F, T>(self, init: T, fold: F) -> FoldWith<Self, T, F>
+    where
+        T: Send + Clone,
+        F: Fn(T, Self::Item) -> T + Sync,
+    {
+        FoldWith::new(self, init, fold)
+    }
+
+    /// Like [`fold`](Self::fold), for a function that can fail: yields one
+    /// `Result` per piece of work, and leaves a piece at its first error.
+    ///
+    /// Follow it with [`try_reduce`](Self::try_reduce), which stops the other
+    /// pieces too.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let total = |inputs: &[&str]| {
+    ///     inputs
+    ///         .par_iter()
+    ///         .try_fold(|| 0u32, |sum, s| s.parse::<u32>().map(|x| sum + x))
+    ///         .try_reduce(|| 0, |a, b| Ok(a + b))
+    /// };
+    /// assert_eq!(total(&["1", "2", "3"]), Ok(6));
+    /// assert!(total(&["1", "two", "3"]).is_err());
+    /// ```
+    fn try_fold<T, E, Id, F>(self, identity: Id, fold: F) -> TryFold<Self, Id, F>
+    where
+        Id: Fn() -> T + Sync,
+        F: Fn(T, Self::Item) -> Result<T, E> + Sync,
+    {
+        TryFold::new(self, identity, fold)
+    }
+
+    /// Like [`try_fold`](Self::try_fold), with an accumulator that starts as
+    /// a clone of `init`.
+    fn try_fold_with<T, E, F>(self, init: T, fold: F) -> TryFoldWith<Self, T, F>
+    where
+        T: Send + Clone,
+        F: Fn(T, Self::Item) -> Result<T, E> + Sync,
+    {
+        TryFoldWith::new(self, init, fold)
     }
 
     /// Keeps the items for which `predicate` returns `true`.
@@ -344,6 +512,43 @@ pub trait ParallelIterator: Sized + Sync {
         R: IntoIterator,
     {
         FlatMapIter::new(self, f)
+    }
+
+    /// Yields the items of the collections or parallel iterators that this
+    /// iterator yields, in order.
+    ///
+    /// The same as [`flat_map`](Self::flat_map) with a function that returns
+    /// its argument: one inner collection is processed on one thread.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let rows = vec![vec![1, 2], vec![], vec![3]];
+    /// let all: Vec<i32> = rows.into_par_iter().flatten().collect();
+    /// assert_eq!(all, [1, 2, 3]);
+    /// ```
+    fn flatten(self) -> Flatten<Self>
+    where
+        Self::Item: IntoParallelIterator,
+    {
+        Flatten::new(self)
+    }
+
+    /// Like [`flatten`](Self::flatten), for items that are sequential
+    /// iterators or collections.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let some = [Some(1), None, Some(3)];
+    /// let sum: i32 = some.par_iter().flatten_iter().sum();
+    /// assert_eq!(sum, 4);
+    /// ```
+    fn flatten_iter(self) -> FlattenIter<Self>
+    where
+        Self::Item: IntoIterator,
+    {
+        FlattenIter::new(self)
     }
 
     /// Yields the items of this iterator, then those of `other`.
@@ -438,6 +643,30 @@ pub trait ParallelIterator: Sized + Sync {
             // SAFETY: see `fold_reduce`.
             &|acc, range| unsafe { self.piece(Internal, range) }.fold(acc, &op),
             &op,
+        )
+    }
+
+    /// Combines all items with `op`, which must be associative and
+    /// commutative. Returns `None` for an empty iterator.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let words = ["to", "parallel", "or"];
+    /// let longest = words.par_iter().copied().reduce_with(|a, b| if b.len() > a.len() { b } else { a });
+    /// assert_eq!(longest, Some("parallel"));
+    /// ```
+    fn reduce_with<Op>(self, op: Op) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        Op: Fn(Self::Item, Self::Item) -> Self::Item + Sync,
+    {
+        self.map(Some).reduce(
+            || None,
+            |a, b| match (a, b) {
+                (Some(a), Some(b)) => Some(op(a, b)),
+                (a, b) => a.or(b),
+            },
         )
     }
 
@@ -677,12 +906,10 @@ pub trait ParallelIterator: Sized + Sync {
         Self::Item: Send,
         P: Fn(&Self::Item) -> bool + Sync,
     {
-        search(&self, false, &|block| {
+        search(&self, Match::Any, &|block| {
             // SAFETY: see `search`.
-            let item = unsafe { self.piece(Internal, block.clone()) }.find(&predicate)?;
-            Some((block.start, item))
+            unsafe { self.piece(Internal, block) }.find(&predicate)
         })
-        .map(|(_, item)| item)
     }
 
     /// Returns the first item, in iteration order, for which `predicate`
@@ -700,12 +927,33 @@ pub trait ParallelIterator: Sized + Sync {
         Self::Item: Send,
         P: Fn(&Self::Item) -> bool + Sync,
     {
-        search(&self, true, &|block| {
+        search(&self, Match::First, &|block| {
             // SAFETY: see `search`.
-            let item = unsafe { self.piece(Internal, block.clone()) }.find(&predicate)?;
-            Some((block.start, item))
+            unsafe { self.piece(Internal, block) }.find(&predicate)
         })
-        .map(|(_, item)| item)
+    }
+
+    /// Returns the last item, in iteration order, for which `predicate`
+    /// returns `true`. The search starts at the end, and threads stop
+    /// searching positions before the best match found so far.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let last = (0..1_000_000u32).into_par_iter().find_last(|&x| x % 1000 == 0);
+    /// assert_eq!(last, Some(999_000));
+    /// ```
+    fn find_last<P>(self, predicate: P) -> Option<Self::Item>
+    where
+        Self::Item: Send,
+        P: Fn(&Self::Item) -> bool + Sync,
+    {
+        search(&self, Match::Last, &|block| {
+            // SAFETY: see `search`.
+            unsafe { self.piece(Internal, block) }
+                .filter(&predicate)
+                .last()
+        })
     }
 
     /// Returns `true` if `predicate` holds for any item, stopping all
@@ -714,10 +962,11 @@ pub trait ParallelIterator: Sized + Sync {
     where
         P: Fn(Self::Item) -> bool + Sync,
     {
-        search(&self, false, &|block| {
+        search(&self, Match::Any, &|block| {
             // SAFETY: see `search`.
-            let found = unsafe { self.piece(Internal, block.clone()) }.any(&predicate);
-            found.then_some((block.start, ()))
+            unsafe { self.piece(Internal, block) }
+                .any(&predicate)
+                .then_some(())
         })
         .is_some()
     }
@@ -747,12 +996,10 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(Self::Item) -> Option<R> + Sync,
         R: Send,
     {
-        search(&self, false, &|block| {
+        search(&self, Match::Any, &|block| {
             // SAFETY: see `search`.
-            let found = unsafe { self.piece(Internal, block.clone()) }.find_map(&f)?;
-            Some((block.start, found))
+            unsafe { self.piece(Internal, block) }.find_map(&f)
         })
-        .map(|(_, found)| found)
     }
 
     /// Returns `f` of the first item, in iteration order, for which it
@@ -769,12 +1016,30 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(Self::Item) -> Option<R> + Sync,
         R: Send,
     {
-        search(&self, true, &|block| {
+        search(&self, Match::First, &|block| {
             // SAFETY: see `search`.
-            let found = unsafe { self.piece(Internal, block.clone()) }.find_map(&f)?;
-            Some((block.start, found))
+            unsafe { self.piece(Internal, block) }.find_map(&f)
         })
-        .map(|(_, found)| found)
+    }
+
+    /// Returns `f` of the last item, in iteration order, for which it
+    /// returns some. See [`find_last`](Self::find_last).
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let words = ["x", "7", "y", "42", "z"];
+    /// assert_eq!(words.par_iter().find_map_last(|w| w.parse::<u32>().ok()), Some(42));
+    /// ```
+    fn find_map_last<F, R>(self, f: F) -> Option<R>
+    where
+        F: Fn(Self::Item) -> Option<R> + Sync,
+        R: Send,
+    {
+        search(&self, Match::Last, &|block| {
+            // SAFETY: see `search`.
+            unsafe { self.piece(Internal, block) }.filter_map(&f).last()
+        })
     }
 
     /// Calls `f` on every item until one call returns an error, then stops
@@ -800,17 +1065,62 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(Self::Item) -> Result<(), E> + Sync,
         E: Send,
     {
-        let failed = search(&self, false, &|block| {
+        let failed = search(&self, Match::Any, &|block| {
             // SAFETY: see `search`.
-            let error = unsafe { self.piece(Internal, block.clone()) }
+            unsafe { self.piece(Internal, block) }
                 .try_for_each(&f)
-                .err()?;
-            Some((block.start, error))
+                .err()
         });
         match failed {
-            Some((_, error)) => Err(error),
+            Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// Like [`try_for_each`](Self::try_for_each), with mutable access to a
+    /// state made by `init`, which runs once per piece of work. See
+    /// [`map_init`](Self::map_init).
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    /// use std::fmt::Write;
+    ///
+    /// let checked = (0..100u32).into_par_iter().try_for_each_init(String::new, |text, x| {
+    ///     text.clear();
+    ///     write!(text, "{x}")
+    /// });
+    /// assert_eq!(checked, Ok(()));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error returned by `f`.
+    fn try_for_each_init<Init, S, F, E>(self, init: Init, f: F) -> Result<(), E>
+    where
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, Self::Item) -> Result<(), E> + Sync,
+        E: Send,
+    {
+        // Not a `search`, whose small blocks would each get a new state.
+        self.try_fold(&init, |mut state, item| f(&mut state, item).map(|()| state))
+            .map(|folded| folded.map(drop))
+            .try_reduce(|| (), |(), ()| Ok(()))
+    }
+
+    /// Like [`try_for_each`](Self::try_for_each), with mutable access to a
+    /// clone of `init`, which is cloned once per piece of work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error returned by `f`.
+    fn try_for_each_with<T, F, E>(self, init: T, f: F) -> Result<(), E>
+    where
+        T: Send + Clone,
+        F: Fn(&mut T, Self::Item) -> Result<(), E> + Sync,
+        E: Send,
+    {
+        let init = Prototype::new(init);
+        self.try_for_each_init(|| init.get(), f)
     }
 
     /// Combines the `Ok` values of an iterator of results with `op`,
@@ -876,6 +1186,40 @@ pub trait ParallelIterator: Sized + Sync {
             },
             &combine,
         )
+    }
+
+    /// Like [`try_reduce`](Self::try_reduce) without an identity element:
+    /// returns `None` for an empty iterator.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let product = |values: &[u8]| {
+    ///     values
+    ///         .par_iter()
+    ///         .map(|&v| Ok::<u8, &str>(v))
+    ///         .try_reduce_with(|a, b| a.checked_mul(b).ok_or("overflow"))
+    /// };
+    /// assert_eq!(product(&[]), None);
+    /// assert_eq!(product(&[4, 5]), Some(Ok(20)));
+    /// assert_eq!(product(&[40, 50]), Some(Err("overflow")));
+    /// ```
+    fn try_reduce_with<T, E, Op>(self, op: Op) -> Option<Result<T, E>>
+    where
+        Self: ParallelIterator<Item = Result<T, E>>,
+        T: Send,
+        E: Send,
+        Op: Fn(T, T) -> Result<T, E> + Sync,
+    {
+        self.map(|item| item.map(Some))
+            .try_reduce(
+                || None,
+                |a, b| match (a, b) {
+                    (Some(a), Some(b)) => op(a, b).map(Some),
+                    (a, b) => Ok(a.or(b)),
+                },
+            )
+            .transpose()
     }
 }
 
@@ -1029,6 +1373,120 @@ pub trait IndexedParallelIterator: ParallelIterator {
         Zip::new(self, other.into_par_iter())
     }
 
+    /// Like [`zip`](Self::zip), for iterators that must have the same length.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let mut totals = [1, 2, 3];
+    /// totals.par_iter_mut().zip_eq(&[10, 20, 30]).for_each(|(total, x)| *total += x);
+    /// assert_eq!(totals, [11, 22, 33]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lengths differ.
+    fn zip_eq<Z>(self, other: Z) -> Zip<Self, Z::Iter>
+    where
+        Z: IntoParallelIterator,
+        Z::Iter: IndexedParallelIterator,
+    {
+        let other = other.into_par_iter();
+        assert_eq!(
+            self.len(),
+            other.len(),
+            "the iterators must have the same length"
+        );
+        Zip::new(self, other)
+    }
+
+    /// Groups the items into vectors of `size` items; the last one may be
+    /// shorter.
+    ///
+    /// Every group is allocated. To group the items of a slice, use
+    /// [`par_chunks`](ParallelSlice::par_chunks), which does not allocate.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let groups: Vec<Vec<u32>> = (0..5u32).into_par_iter().chunks(2).collect();
+    /// assert_eq!(groups, [vec![0, 1], vec![2, 3], vec![4]]);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size` is 0.
+    fn chunks(self, size: usize) -> ItemChunks<Self> {
+        ItemChunks::new(self, size)
+    }
+
+    /// Compares the items with those of `other` like [`Iterator::cmp`]: the
+    /// first pair that differs decides, then the lengths do.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    /// use std::cmp::Ordering;
+    ///
+    /// assert_eq!([1, 2, 3].par_iter().cmp(&[1, 3]), Ordering::Less);
+    /// ```
+    fn cmp<C>(self, other: C) -> core::cmp::Ordering
+    where
+        C: IntoParallelIterator<Item = Self::Item>,
+        C::Iter: IndexedParallelIterator,
+        Self::Item: Ord,
+    {
+        let other = other.into_par_iter();
+        let lengths = self.len().cmp(&other.len());
+        self.zip(other)
+            .map(|(a, b)| a.cmp(&b))
+            .find_first(|order| order.is_ne())
+            .unwrap_or(lengths)
+    }
+
+    /// Compares the items with those of `other` like
+    /// [`Iterator::partial_cmp`]: the first pair that differs, or cannot be
+    /// compared, decides, then the lengths do.
+    fn partial_cmp<C>(self, other: C) -> Option<core::cmp::Ordering>
+    where
+        C: IntoParallelIterator,
+        C::Iter: IndexedParallelIterator,
+        Self::Item: PartialOrd<C::Item>,
+    {
+        let other = other.into_par_iter();
+        let lengths = self.len().cmp(&other.len());
+        self.zip(other)
+            .map(|(a, b)| a.partial_cmp(&b))
+            .find_first(|&order| order != Some(core::cmp::Ordering::Equal))
+            .unwrap_or(Some(lengths))
+    }
+
+    /// Whether the items are equal to those of `other`, and as many.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// assert!((0..1000u32).into_par_iter().eq((0..1000u32).into_par_iter()));
+    /// ```
+    fn eq<C>(self, other: C) -> bool
+    where
+        C: IntoParallelIterator,
+        C::Iter: IndexedParallelIterator,
+        Self::Item: PartialEq<C::Item>,
+    {
+        let other = other.into_par_iter();
+        self.len() == other.len() && self.zip(other).all(|(a, b)| a == b)
+    }
+
+    /// Whether the items differ from those of `other`, or their number does.
+    fn ne<C>(self, other: C) -> bool
+    where
+        C: IntoParallelIterator,
+        C::Iter: IndexedParallelIterator,
+        Self::Item: PartialEq<C::Item>,
+    {
+        !self.eq(other)
+    }
+
     /// Collects the items into `target`, in order, replacing its contents.
     ///
     /// Reuses `target`'s buffer: if its capacity is at least
@@ -1054,12 +1512,12 @@ pub trait IndexedParallelIterator: ParallelIterator {
     where
         P: Fn(Self::Item) -> bool + Sync,
     {
-        search(&self, false, &|block| {
+        search(&self, Match::Any, &|block| {
+            let start = block.start;
             // SAFETY: see `search`.
-            let offset = unsafe { self.piece(Internal, block.clone()) }.position(&predicate)?;
-            Some((block.start + offset, block.start + offset))
+            let offset = unsafe { self.piece(Internal, block) }.position(&predicate)?;
+            Some(start + offset)
         })
-        .map(|(_, index)| index)
     }
 
     /// Returns the index of the first item for which `predicate` returns
@@ -1075,12 +1533,31 @@ pub trait IndexedParallelIterator: ParallelIterator {
     where
         P: Fn(Self::Item) -> bool + Sync,
     {
-        search(&self, true, &|block| {
+        search(&self, Match::First, &|block| {
+            let start = block.start;
             // SAFETY: see `search`.
-            let offset = unsafe { self.piece(Internal, block.clone()) }.position(&predicate)?;
-            Some((block.start + offset, block.start + offset))
+            let offset = unsafe { self.piece(Internal, block) }.position(&predicate)?;
+            Some(start + offset)
         })
-        .map(|(_, index)| index)
+    }
+
+    /// Returns the index of the last item for which `predicate` returns
+    /// `true`.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let values = [3, 8, 1, 8, 5];
+    /// assert_eq!(values.par_iter().position_last(|&x| x == 8), Some(3));
+    /// ```
+    fn position_last<P>(self, predicate: P) -> Option<usize>
+    where
+        P: Fn(Self::Item) -> bool + Sync,
+    {
+        let len = self.len();
+        self.rev()
+            .position_first(predicate)
+            .map(|from_back| len - 1 - from_back)
     }
 }
 
@@ -1144,34 +1621,50 @@ where
     })
 }
 
+/// Which match a [`search`] returns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Match {
+    /// Whichever is found first, by any thread.
+    Any,
+    /// The first in iteration order.
+    First,
+    /// The last in iteration order.
+    Last,
+}
+
 /// Shared engine of the early-exit consumers.
 ///
 /// Calls `look` on blocks of at most [`SEARCH_BLOCK`] base items until one
-/// returns a match, tagged with a position used to order matches. Every
-/// base index is covered by at most one block, and `iter` is borrowed from
-/// a consumer that owns it, so `look` may call
-/// [`ParallelIterator::piece`] on the block it receives. With
-/// `first`, the match in the lowest block wins and only blocks after the
-/// best match so far are skipped; otherwise the first match found stops
-/// every thread. Skipped items are dropped.
+/// returns a match. Every base index is covered by at most one block, and
+/// `iter` is borrowed from a consumer that owns it, so `look` may call
+/// [`ParallelIterator::piece`] on the block it receives. If the first or the
+/// last match is `wanted`, only blocks behind the best match so far are
+/// skipped; otherwise a match stops every thread. Skipped items are dropped.
 fn search<I, T>(
     iter: &I,
-    first: bool,
-    look: &(impl Fn(Range<usize>) -> Option<(usize, T)> + Sync),
-) -> Option<(usize, T)>
+    wanted: Match,
+    look: &(impl Fn(Range<usize>) -> Option<T> + Sync),
+) -> Option<T>
 where
     I: ParallelIterator,
     T: Send,
 {
-    // Blocks starting at or after this index cannot improve the result.
+    let len = iter.base_len(Internal);
+    // A search for the last match walks the blocks from the back. Positions
+    // below are steps of the walk, and this gives the base items at some.
+    let base = |steps: Range<usize>| match wanted {
+        Match::Any | Match::First => steps,
+        Match::Last => len - steps.end..len - steps.start,
+    };
+    // Blocks starting at or after this position cannot improve the result.
     let limit = AtomicUsize::new(usize::MAX);
-    let lower = |a: Option<(usize, T)>, b: Option<(usize, T)>| match (a, b) {
+    let earlier = |a: Option<(usize, T)>, b: Option<(usize, T)>| match (a, b) {
         (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
         (a, b) => a.or(b),
     };
     pool::with_current(|pool| {
         pool.fold_reduce_min(
-            0..iter.base_len(Internal),
+            0..len,
             iter.min_len(Internal),
             || None,
             |mut best, range| {
@@ -1182,20 +1675,22 @@ where
                     if start >= limit.load(Ordering::Relaxed) {
                         // SAFETY: these indices were not requested yet, and
                         // will not be: the loop ends here.
-                        drop(unsafe { iter.piece(Internal, start..range.end) });
+                        drop(unsafe { iter.piece(Internal, base(start..range.end)) });
                         break;
                     }
                     let block = start..range.end.min(start + SEARCH_BLOCK);
                     start = block.end;
-                    let found = look(block.clone());
-                    if found.is_some() {
-                        limit.fetch_min(if first { block.start } else { 0 }, Ordering::Relaxed);
-                        best = lower(best, found);
+                    let position = block.start;
+                    if let Some(found) = look(base(block)) {
+                        let stop_at = if wanted == Match::Any { 0 } else { position };
+                        limit.fetch_min(stop_at, Ordering::Relaxed);
+                        best = earlier(best, Some((position, found)));
                     }
                 }
                 best
             },
-            lower,
+            earlier,
         )
     })
+    .map(|(_, found)| found)
 }

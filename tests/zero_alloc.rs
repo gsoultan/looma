@@ -6,6 +6,7 @@
 //! harness to keep the harness's own allocations out of the count.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::VecDeque;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -191,6 +192,36 @@ fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64
     });
 }
 
+/// The less common adapters and sources that do not build a collection.
+fn more_iterators(pool: &looma::ThreadPool, data: &[u64], deque: &VecDeque<u64>, text: &str) {
+    use looma::prelude::*;
+
+    pool.install(|| {
+        let folded = data
+            .par_iter()
+            .inspect(|&x| drop(black_box(x)))
+            .try_fold(|| 0u64, |sum, &x| Ok::<u64, ()>(sum ^ x))
+            .try_reduce_with(|a, b| Ok(a ^ b));
+        black_box(folded.is_some());
+        let options = data.par_iter().map(|&x| (x % 2 == 0).then_some(x));
+        black_box(options.flatten_iter().update(|x| *x += 1).max());
+        black_box(data.par_iter().find_last(|&&x| x % 1000 == 1));
+        black_box(data.par_iter().position_last(|&x| x % 1000 == 1));
+        black_box(data.par_iter().zip_eq(data).all(|(a, b)| a == b));
+        black_box(data.par_iter().cmp(data));
+        black_box(data.par_chunk_by(|a, b| a <= b).count());
+        black_box(deque.par_iter().sum::<u64>());
+        black_box(text.par_lines().map(str::len).max());
+        black_box(text.par_split_whitespace().count());
+        black_box(text.par_chars().filter(|c| c.is_uppercase()).count());
+        // These clone their state under a lock, which macOS allocates.
+        if cfg!(not(target_os = "macos")) {
+            black_box(data.par_iter().fold_with(0, |sum, x| sum ^ x).max());
+            data.par_iter().for_each_with(0, |sum, x| *sum ^= x);
+        }
+    });
+}
+
 /// Calls made while another thread has the pool, which idle workers join.
 /// Returns how often they allocated.
 fn beside_another_caller(pool: &looma::ThreadPool, data: &[u64]) -> usize {
@@ -241,8 +272,12 @@ fn main() {
     let mut collected: Vec<u64> = Vec::with_capacity(data.len());
     let token = looma::CancelToken::new();
 
+    let deque: VecDeque<u64> = data.iter().copied().collect();
+    let text = "some Words\non two lines\n".repeat(1000);
+
     let mut workload = || {
         iterators(&pool, &mut data, &mut collected);
+        more_iterators(&pool, &data, &deque, &text);
         token.reset();
         black_box(pool.for_each_range_cancellable(0..50_000, &token, |piece| {
             if piece.contains(&20_000) {

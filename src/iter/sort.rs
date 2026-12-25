@@ -29,6 +29,8 @@ use core::ops::Range;
 
 pub(super) use stable::stable;
 
+use super::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
+
 /// Below this many items, sorting runs sequentially.
 const SEQUENTIAL: usize = 1 << 13;
 
@@ -84,6 +86,33 @@ where
     } else if !is_sorted(slice, &|a, b| compare(b, a) != Ordering::Less) {
         let goal = stray_goal::<T>().min(leaf * 4);
         sort_nearly_sorted(slice, goal, leaf, threads, compare);
+    }
+}
+
+/// Sorts `slice` by `key`, which is called once per item, preserving the
+/// order of equal items.
+pub(super) fn by_cached_key<T, K>(slice: &mut [T], key: &(impl Fn(&T) -> K + Sync))
+where
+    T: Send,
+    K: Ord + Send,
+{
+    // Mutable access to the items, because `T` may not be `Sync`.
+    let mut order: Vec<(K, usize)> = slice
+        .par_iter_mut()
+        .enumerate()
+        .map(|(index, item)| (key(item), index))
+        .collect();
+    // The indices are all different, so this keeps equal items in order.
+    unstable(&mut order, &Ord::cmp);
+    for place in 0..slice.len() {
+        // Items were swapped out of the places before this one. Follow them
+        // to where the one that belongs here is now.
+        let mut from = order[place].1;
+        while from < place {
+            from = order[from].1;
+        }
+        order[place].1 = from;
+        slice.swap(place, from);
     }
 }
 
