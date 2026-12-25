@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-24
+
 ### Changed
 
 - `par_sort_unstable` is faster on nearly sorted input, the one common case
@@ -249,7 +251,8 @@ First release.
 - No heap allocation per parallel call, checked by a counting-allocator
   test; unsafe code checked with Miri, lock-free structures with loom.
 
-[Unreleased]: https://github.com/gsoultan/looma/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/gsoultan/looma/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/gsoultan/looma/releases/tag/v0.4.1
 [0.4.0]: https://github.com/gsoultan/looma/releases/tag/v0.4.0
 [0.3.1]: https://github.com/gsoultan/looma/releases/tag/v0.3.1
 [0.3.0]: https://github.com/gsoultan/looma/releases/tag/v0.3.0
