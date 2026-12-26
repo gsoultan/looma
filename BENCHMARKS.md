@@ -132,11 +132,11 @@ sequential loop in both libraries, because every item passes through a lock.
 ### Scopes with many tasks
 
 `rayon::scope` against `looma::scope`, one run each on the 4-core VM. A
-small task takes about 1 µs. Before this change all tasks of a scope went
+small task takes about 1 µs. Before 0.5.0 all tasks of a scope went
 through one queue with a lock, and looma was 2.5 to 4.3 times slower than
 rayon in every row but the first.
 
-| Benchmark | rayon | looma | looma vs rayon |
+| Benchmark | rayon | looma 0.5.0 | looma vs rayon |
 |---|---:|---:|---:|
 | 8 large tasks | 133 µs | 57.2 µs | **2.3x faster** |
 | 64 small tasks | 60.1 µs | 37.3 µs | **1.6x faster** |
