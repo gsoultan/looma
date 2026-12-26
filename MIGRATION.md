@@ -26,7 +26,7 @@ rayon's name:
 
 ```toml
 [dependencies]
-rayon = { package = "looma", version = "0.4" }
+rayon = { package = "looma", version = "0.5" }
 ```
 
 This is how three published crates (`tokei`, `fast_image_resize` and
