@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Internal
+
+- The nightly benchmark comparison aligns loops in both builds, so that where
+  the compiler happens to place a benchmark's own loop no longer looks like a
+  change in looma. This is what made `join/flat` seem slower in 0.5.0.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

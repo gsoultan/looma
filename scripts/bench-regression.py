@@ -10,6 +10,10 @@ more than the threshold behind those of the baseline. Benchmarks that look
 slower are run again, together with the baseline, before they are reported: a
 busy neighbour on a shared machine seldom slows the same side down every time.
 
+Both sides are built with loops aligned to cache lines. Otherwise an unrelated
+change can move a benchmark's inner loop across the end of a line, which alone
+made `join/flat` 30% slower on an AMD EPYC 7763.
+
     scripts/bench-regression.py                   # against the latest tag
     scripts/bench-regression.py --baseline main   # against a branch
 """
@@ -26,6 +30,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# Added to the caller's RUSTFLAGS for both sides; see above.
+ALIGN_LOOPS = "-C llvm-args=-align-loops=64"
+
 # Time of each round per benchmark id, in nanoseconds.
 Times = dict[str, list[float]]
 
@@ -39,10 +46,12 @@ def run(*command: str, cwd: Path = ROOT, **options) -> str:
 
 def build(checkout: Path, target: Path) -> Path:
     """Builds the benchmark in `checkout` and returns its executable."""
+    flags = f"{os.environ.get('RUSTFLAGS', '')} {ALIGN_LOOPS}".strip()
     messages = run(
         *("cargo", "bench", "--bench", "vs_rayon", "--no-run"),
         *("--message-format=json", "--target-dir", str(target)),
         cwd=checkout,
+        env={**os.environ, "RUSTFLAGS": flags},
     )
     for line in messages.splitlines():
         message = json.loads(line)
