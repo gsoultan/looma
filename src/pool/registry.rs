@@ -4,12 +4,15 @@
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use super::ThreadPool;
 use super::attendance::{Attendance, Place};
+use super::background::Background;
 use super::context::{self, NestedGuard};
 use super::guest_call::GuestMember;
 use super::guests::Guests;
@@ -19,7 +22,7 @@ use super::stack_job::{JobHeader, ROUND};
 use super::stealing::{self, Backlog, Member, RoundMember, Stealing};
 use crate::sched::{JobDeque, StealRange};
 use crate::stats::{Counters, IdleTimer, Stats};
-use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use crate::sync::{CachePadded, CountLatch, EpochSignal, Groups, SpinPolicy};
 
 type PanicPayload = Box<dyn Any + Send + 'static>;
@@ -35,16 +38,14 @@ pub(crate) struct Registry {
     pub(super) latch: CountLatch,
     round: CachePadded<Round>,
     terminate: AtomicBool,
+    /// A pool handle for code that runs on this registry's threads, so that
+    /// nested calls can find their pool. The user's handle will not do: it
+    /// may move, or even be dropped, while spawned tasks run.
+    handle: OnceLock<ManuallyDrop<ThreadPool>>,
     /// Set when the submitter finished a round last, so that waking the
     /// workers asleep in it was left for the next round (see `Finish::Last`).
     /// Only the submitter touches it, under the submit lock.
     deferred_wake: AtomicBool,
-    /// The pool handle, so that nested calls can find their pool. Written
-    /// at the start of every call that runs on several threads; only
-    /// meaningful while such a call runs, when the handle is borrowed by the
-    /// call and therefore cannot move or drop. A registry has one handle, so
-    /// calls that overlap all write the same pointer.
-    owner: AtomicPtr<ThreadPool>,
     /// First panic raised by a worker in the current round.
     panic: Mutex<Option<PanicPayload>>,
     /// Serializes rounds submitted from different external threads.
@@ -55,6 +56,8 @@ pub(crate) struct Registry {
     pub(super) stealing: Stealing,
     /// Calls that arrived while another caller had the pool.
     pub(super) guests: Guests,
+    /// Tasks that nobody waits for.
+    pub(super) background: Background,
     pub(super) attendance: Attendance,
     /// Participants that share a NUMA node, as consecutive indices (one
     /// group when the topology is unknown). Thieves look here first.
@@ -92,14 +95,19 @@ unsafe impl Send for Registry {}
 impl Registry {
     /// `nodes` groups the participants that share a NUMA node (use
     /// [`Groups::single`] when unknown).
-    pub(crate) fn new(participants: usize, spin: SpinPolicy, nodes: Groups) -> Self {
+    pub(crate) fn new(
+        participants: usize,
+        spin: SpinPolicy,
+        nodes: Groups,
+        background: Background,
+    ) -> Arc<Self> {
         assert!(participants > 0, "a pool needs at least one participant");
         assert!(
             u32::try_from(participants).is_ok(),
             "too many threads for one pool"
         );
         assert_eq!(nodes.participants(), participants);
-        Self {
+        let registry = Arc::new(Self {
             signal: EpochSignal::default(),
             // Arrivals are counted per NUMA node, so that only the last
             // arrival on each node touches a line shared across nodes.
@@ -111,7 +119,7 @@ impl Registry {
             }),
             terminate: AtomicBool::new(false),
             deferred_wake: AtomicBool::new(false),
-            owner: AtomicPtr::new(core::ptr::null_mut()),
+            handle: OnceLock::new(),
             panic: Mutex::new(None),
             submit: Mutex::new(()),
             slots: (0..participants)
@@ -119,11 +127,34 @@ impl Registry {
                 .collect(),
             stealing: Stealing::new(nodes.clone()),
             guests: Guests::new(participants),
+            background,
             attendance: Attendance::new(&nodes),
             nodes,
             stats: Stats::new(participants),
             spin,
-        }
+        });
+        // SAFETY: the pointer comes from a live `Arc`. This second one is not
+        // counted, or the registry would keep itself alive, and so it must
+        // never be dropped, hence the `ManuallyDrop`. It is only reached
+        // through the registry, so it is not used once that is gone.
+        let uncounted = unsafe { Arc::from_raw(Arc::as_ptr(&registry)) };
+        let handle = ThreadPool {
+            registry: uncounted,
+            workers: Vec::new(),
+        };
+        // It was not set before.
+        let _ = registry.handle.set(ManuallyDrop::new(handle));
+        registry
+    }
+
+    /// A handle to this pool that is valid as long as the registry is.
+    pub(crate) fn handle(&self) -> &ThreadPool {
+        self.handle.get().expect("set by `new`")
+    }
+
+    /// Another owner of this registry.
+    pub(super) fn share(&self) -> Arc<Self> {
+        Arc::clone(&self.handle().registry)
     }
 
     /// Number of threads that take part in a round, including the submitter.
@@ -131,56 +162,27 @@ impl Registry {
         self.slots.len()
     }
 
-    /// Starts a submission made through `pool`, which must be a handle to
-    /// this registry. Rounds from other threads wait until the returned
-    /// session is dropped.
-    pub(crate) fn begin<'r>(&'r self, pool: &'r ThreadPool) -> Session<'r> {
-        debug_assert!(core::ptr::eq(pool.registry(), self));
-        let guard = lock(&self.submit);
-        self.set_owner(pool);
+    /// Starts a submission. Rounds from other threads wait until the
+    /// returned session is dropped.
+    pub(crate) fn begin(&self) -> Session<'_> {
         Session {
             registry: self,
-            _guard: guard,
+            _guard: lock(&self.submit),
         }
     }
 
     /// Like [`begin`](Self::begin), but returns `None` instead of waiting
     /// if another thread is running rounds on this registry.
-    pub(crate) fn try_begin<'r>(&'r self, pool: &'r ThreadPool) -> Option<Session<'r>> {
-        debug_assert!(core::ptr::eq(pool.registry(), self));
+    pub(crate) fn try_begin(&self) -> Option<Session<'_>> {
         let guard = match self.submit.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        self.set_owner(pool);
         Some(Session {
             registry: self,
             _guard: guard,
         })
-    }
-
-    pub(super) fn set_owner(&self, pool: &ThreadPool) {
-        debug_assert!(core::ptr::eq(pool.registry(), self));
-        // Release: read by threads that take part in the call, which start
-        // after they acquire its round or one of its jobs.
-        self.owner
-            .store(core::ptr::from_ref(pool).cast_mut(), Ordering::Release);
-    }
-
-    /// The pool handle whose call this thread is taking part in.
-    ///
-    /// # Safety
-    ///
-    /// Must be called from user code running inside a round or a guest's
-    /// call of this registry, and the reference must not outlive that call.
-    pub(crate) unsafe fn owner(&self) -> &ThreadPool {
-        let owner = self.owner.load(Ordering::Acquire);
-        debug_assert!(!owner.is_null());
-        // SAFETY: the call stored a pointer to the handle it borrows. That
-        // borrow lasts until the call is over, and per the caller's contract
-        // so does this use.
-        unsafe { &*owner }
     }
 
     /// The counters shared with users.
@@ -190,14 +192,19 @@ impl Registry {
     }
 
     /// The counters of the thread with index `me`, which may be in a guest's
-    /// call. A guest counts as participant 0, like any other caller.
+    /// call.
     pub(crate) fn counters(&self, me: usize) -> &Counters {
-        let participants = self.participants();
-        self.stats.of(match me.checked_sub(participants) {
+        self.stats.of(self.thread_index(me))
+    }
+
+    /// Which of the pool's threads the one with index `me` is: itself in a
+    /// round, its worker in a guest's call or a task. A guest counts as
+    /// participant 0, like any other caller, and so does the stand-in.
+    pub(crate) fn thread_index(&self, me: usize) -> usize {
+        match me.checked_sub(self.participants()) {
             None => me,
-            Some(lane) if lane < participants => lane,
-            Some(_) => 0,
-        })
+            Some(lane) => self.guests.thread_of(lane),
+        }
     }
 
     /// The deque on which the thread with index `me` offers nested jobs.
@@ -352,8 +359,18 @@ impl Registry {
     pub(crate) fn terminate(&self) {
         self.terminate.store(true, Ordering::Release);
         self.signal.advance();
+        self.background.terminate();
         // Workers released from the last round may still sleep there.
         self.stealing.wake_sleepers();
+    }
+
+    pub(super) fn is_terminated(&self) -> bool {
+        self.terminate.load(Ordering::Acquire)
+    }
+
+    /// The thread that stands in for the caller, once it was needed.
+    pub(super) fn stand_in(&self) -> Option<JoinHandle<()>> {
+        self.background.take_stand_in()
     }
 
     /// The number of the last round published.
@@ -373,10 +390,12 @@ impl Registry {
                 seen = self.attend(index, round);
                 continue;
             }
-            if self.terminate.load(Ordering::Acquire) {
+            // Tasks spawned before the pool was dropped still run. The flag
+            // first: whoever set it had spawned its tasks before.
+            if self.is_terminated() && !self.background.has_tasks() {
                 return;
             }
-            if self.guests.want_help() {
+            if self.want_help() {
                 match self.help_guest(index, Place::Between(seen)) {
                     Place::Between(round) => seen = round,
                     Place::Inside(_) => unreachable!("joined a round while away"),
@@ -384,9 +403,12 @@ impl Registry {
                 continue;
             }
             let idle = IdleTimer::start();
-            epoch = self
-                .signal
-                .wait_for_change(epoch, self.spin, || self.guests.want_help());
+            epoch = self.signal.wait_for_change(epoch, self.spin, || {
+                // The wake-up for the shutdown may be behind this worker
+                // already, if it stayed on for a task that another
+                // thread then took.
+                self.want_help() || self.is_terminated()
+            });
             self.stats.of(index).idle(idle);
         }
     }
@@ -562,7 +584,7 @@ mod loom_tests {
     use loom::sync::atomic::{AtomicUsize, Ordering};
     use loom::thread;
 
-    use super::{Registry, ThreadPool};
+    use super::{Background, Registry, ThreadPool};
     use crate::sync::{Groups, SpinPolicy};
 
     /// Threads go straight to sleep whenever they have nothing to do.
@@ -570,6 +592,16 @@ mod loom_tests {
         spin: std::time::Duration::ZERO,
         yields: 0,
     };
+
+    /// Without a stand-in, unless the model runs one.
+    fn new_registry(threads: usize) -> Arc<Registry> {
+        Registry::new(
+            threads,
+            NO_SPIN,
+            Groups::single(threads),
+            Background::default(),
+        )
+    }
 
     /// Runs one round per entry of `rounds`, with that many of the
     /// `threads` participants, then shuts the pool down. Every participant
@@ -580,7 +612,7 @@ mod loom_tests {
         let mut model = loom::model::Builder::new();
         model.preemption_bound = Some(preemptions);
         model.check(move || {
-            let registry = Arc::new(Registry::new(threads, NO_SPIN, Groups::single(threads)));
+            let registry = new_registry(threads);
             let pool = ThreadPool {
                 registry: Arc::clone(&registry),
                 workers: Vec::new(),
@@ -593,7 +625,7 @@ mod loom_tests {
                 .collect();
             for &active in rounds {
                 let ran = AtomicUsize::new(0);
-                pool.registry().begin(&pool).run(active, &|_| {
+                pool.registry().begin().run(active, &|_| {
                     ran.fetch_add(1, Ordering::Relaxed);
                 });
                 assert_eq!(ran.load(Ordering::Relaxed), active);
@@ -637,7 +669,7 @@ mod loom_tests {
         model.preemption_bound = Some(preemptions);
         model.max_branches = 10_000;
         model.check(move || {
-            let registry = Arc::new(Registry::new(2, NO_SPIN, Groups::single(2)));
+            let registry = new_registry(2);
             let pool = ThreadPool {
                 registry: Arc::clone(&registry),
                 workers: Vec::new(),
@@ -646,7 +678,7 @@ mod loom_tests {
                 let registry = Arc::clone(&registry);
                 thread::spawn(move || registry.worker_main(1))
             };
-            let guest = registry.guest(&pool, 2).unwrap();
+            let guest = registry.guest(2).unwrap();
             guest.run(|me| call(&pool, me));
             drop(guest);
             // Asks the worker to exit.
@@ -663,7 +695,7 @@ mod loom_tests {
         let count = |index: usize| {
             calls[index].fetch_add(1, Ordering::Relaxed);
         };
-        let session = pool.registry().begin(pool);
+        let session = pool.registry().begin();
         if on_all {
             session.run_on_all(active, &count);
         } else {
@@ -733,7 +765,7 @@ mod loom_tests {
         check_guest(2, |pool, me| {
             let taken = Notify::new();
             let run_round = || {
-                pool.registry().begin(pool).run(2, &|index| {
+                pool.registry().begin().run(2, &|index| {
                     if index == 0 {
                         taken.wait();
                     }
@@ -749,7 +781,7 @@ mod loom_tests {
     fn a_worker_asleep_in_a_round_joins_a_guest() {
         check_guest(2, |pool, me| {
             let taken = Notify::new();
-            pool.registry().begin(pool).run(2, &|index| {
+            pool.registry().begin().run(2, &|index| {
                 if index == 0 {
                     pool.registry().join(me, || taken.wait(), || taken.notify());
                 }
@@ -784,7 +816,7 @@ mod loom_tests {
         model.preemption_bound = Some(2);
         model.max_branches = 10_000;
         model.check(|| {
-            let registry = Arc::new(Registry::new(2, NO_SPIN, Groups::single(2)));
+            let registry = new_registry(2);
             let pool = ThreadPool {
                 registry: Arc::clone(&registry),
                 workers: Vec::new(),
@@ -827,7 +859,7 @@ mod loom_tests {
         model.preemption_bound = Some(1);
         model.max_branches = 10_000;
         model.check(|| {
-            let registry = Arc::new(Registry::new(2, NO_SPIN, Groups::single(2)));
+            let registry = new_registry(2);
             let pool = Arc::new(ThreadPool {
                 registry: Arc::clone(&registry),
                 workers: Vec::new(),
@@ -839,7 +871,7 @@ mod loom_tests {
             let guest = {
                 let pool = Arc::clone(&pool);
                 thread::spawn(move || {
-                    let guest = pool.registry().guest(&pool, 2).unwrap();
+                    let guest = pool.registry().guest(2).unwrap();
                     let results = guest.run(|me| pool.registry().join(me, || 1, || 2));
                     assert_eq!(results, (1, 2));
                 })
@@ -849,6 +881,124 @@ mod loom_tests {
             // Asks the worker to exit.
             drop(pool);
             worker.join().unwrap();
+        });
+    }
+
+    /// Runs `call` on a pool with one worker and, if there is to be one, a
+    /// stand-in, then shuts the pool down.
+    fn check_tasks(
+        preemptions: usize,
+        stand_in: bool,
+        call: impl Fn(&ThreadPool) + Sync + Send + 'static,
+    ) {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(preemptions);
+        model.max_branches = 10_000;
+        model.check(move || {
+            let registry = new_registry(2);
+            let pool = ThreadPool {
+                registry: Arc::clone(&registry),
+                workers: Vec::new(),
+            };
+            let worker = {
+                let registry = Arc::clone(&registry);
+                thread::spawn(move || registry.worker_main(1))
+            };
+            let stand_in = stand_in.then(|| {
+                let registry = Arc::clone(&registry);
+                thread::spawn(move || registry.stand_in_main())
+            });
+            call(&pool);
+            // Asks the threads to exit.
+            drop(pool);
+            worker.join().unwrap();
+            if let Some(stand_in) = stand_in {
+                stand_in.join().unwrap();
+            }
+        });
+    }
+
+    /// The caller is stuck until the task has run, so a worker that slept
+    /// through it would be a deadlock.
+    #[test]
+    fn a_worker_between_rounds_runs_a_task() {
+        check_tasks(3, false, |pool| {
+            for _ in 0..2 {
+                let ran = Arc::new(Notify::new());
+                let notify = Arc::clone(&ran);
+                pool.spawn(move || notify.notify());
+                ran.wait();
+            }
+        });
+    }
+
+    /// As above, when the worker may already be asleep in a round.
+    #[test]
+    fn a_worker_asleep_in_a_round_runs_a_task() {
+        check_tasks(2, false, |pool| {
+            pool.registry().begin().run(2, &|index| {
+                if index == 0 {
+                    let ran = Arc::new(Notify::new());
+                    let notify = Arc::clone(&ran);
+                    pool.spawn(move || notify.notify());
+                    ran.wait();
+                }
+            });
+        });
+    }
+
+    /// The task cannot finish before the rounds are over.
+    #[test]
+    fn a_round_never_waits_for_a_task() {
+        check_tasks(2, false, |pool| {
+            let rounds_over = Arc::new(Notify::new());
+            let wait = Arc::clone(&rounds_over);
+            pool.spawn(move || wait.wait());
+            run_round_that_workers_may_miss(pool, 2, false);
+            run_round_that_workers_may_miss(pool, 2, false);
+            rounds_over.notify();
+        });
+    }
+
+    #[test]
+    fn tasks_run_before_the_pool_is_gone() {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        check_tasks(1, true, move |pool| {
+            let before = ran.swap(0, std::sync::atomic::Ordering::Relaxed);
+            assert!(before == 0 || before == 2);
+            for _ in 0..2 {
+                let ran = Arc::clone(&ran);
+                pool.spawn(move || {
+                    ran.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+        });
+    }
+
+    /// The first task is stuck until the second has run, so both threads
+    /// must wake up although the second `spawn` may leave that to others.
+    #[test]
+    fn two_tasks_wake_two_threads() {
+        check_tasks(1, true, |pool| {
+            let second = Arc::new(Notify::new());
+            let notify = Arc::clone(&second);
+            pool.spawn(move || second.wait());
+            pool.spawn(move || notify.notify());
+        });
+    }
+
+    /// The worker may be woken for the task and find the guest's job, which
+    /// is stuck until the task has run.
+    #[test]
+    fn a_worker_that_helps_a_guest_passes_the_task_on() {
+        check_tasks(0, true, |pool| {
+            let ran = Arc::new(Notify::new());
+            let notify = Arc::clone(&ran);
+            let guest = pool.registry().guest(2).unwrap();
+            guest.run(|me| {
+                pool.spawn(move || notify.notify());
+                pool.registry().join(me, || (), || ran.wait());
+            });
         });
     }
 }

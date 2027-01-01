@@ -7,8 +7,8 @@
 //! reductions, sorts and `join` with no heap allocation per call, low
 //! dispatch latency, and idle threads that go to sleep instead of burning
 //! CPU. The exceptions are the calls that must build something
-//! (`collect`, `unzip`, `partition`, the stable `par_sort`) and [`scope`],
-//! which boxes each spawned task.
+//! (`collect`, `unzip`, `partition`, the stable `par_sort`) and [`scope`]
+//! and [`spawn`], which box each task.
 //!
 //! ## Quick start
 //!
@@ -103,6 +103,7 @@
 //! | Two tasks, or recursive divide-and-conquer | [`join`] |
 //! | A batch of unrelated tasks | [`run_all`] |
 //! | Tasks of different types, spawned as you go | [`scope`] (allocates per task) |
+//! | A task in the background, which nobody waits for | [`spawn`] (allocates per task) |
 //! | Once on every thread | [`broadcast`] |
 //! | Cap the threads a region may use | [`with_max_threads`] |
 //! | Iterator chains (`map`, `filter`, `sum`, `collect`, ...) | [`prelude`] |
@@ -221,20 +222,52 @@ mod sync;
 pub use api::{
     BroadcastContext, CancelToken, Scope, broadcast, fold_reduce, fold_reduce_deterministic,
     for_each, for_each_index, for_each_mut, for_each_range, for_each_range_cancellable,
-    for_each_subslice_mut, join, map_reduce, map_reduce_deterministic, run_all, scope,
+    for_each_subslice_mut, in_place_scope, join, map_reduce, map_reduce_deterministic, run_all,
+    scope, spawn,
 };
 
 /// The traits needed to use parallel iterators: `use looma::prelude::*;`.
 pub mod prelude {
     pub use crate::iter::{
         FromParallelIterator, IndexedParallelIterator, IntoParallelIterator,
-        IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelBridge, ParallelExtend,
-        ParallelIterator, ParallelSlice, ParallelSliceMut, ParallelString,
+        IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelBridge, ParallelDrainFull,
+        ParallelDrainRange, ParallelExtend, ParallelIterator, ParallelSlice, ParallelSliceMut,
+        ParallelString,
     };
 }
 pub use pool::{BuildError, ThreadPool, ThreadPoolBuilder, with_max_threads};
 #[cfg(feature = "stats")]
 pub use stats::WorkerStats;
+
+/// Which thread of the current pool this is, in `0..`[`current_num_threads()`],
+/// or `None` outside of parallel closures, spawned tasks and
+/// [`ThreadPool::install`].
+///
+/// The pool's own threads are `1` and up, and each has a number of its own.
+/// A thread that calls the pool takes part in its call as number `0`, and so
+/// does the thread that [`spawn`] starts in the caller's place.
+///
+/// So the number is **not unique** when several threads call one pool at the
+/// same time, or call it while spawned tasks run: all of them are `0`. Use it
+/// for statistics, or to pick one of several locked buffers, but never rely
+/// on it for memory safety. (In rayon, which moves each call to a thread of
+/// the pool, it is unique.) For a state per thread,
+/// [`fold`](iter::ParallelIterator::fold) and
+/// [`map_init`](iter::ParallelIterator::map_init) are simpler and faster.
+///
+/// ```
+/// use looma::prelude::*;
+///
+/// assert_eq!(looma::current_thread_index(), None);
+/// (0..1000u32).into_par_iter().for_each(|_| {
+///     let index = looma::current_thread_index().unwrap();
+///     assert!(index < looma::current_num_threads());
+/// });
+/// ```
+#[must_use]
+pub fn current_thread_index() -> Option<usize> {
+    pool::with_enclosing(|pool| pool?.current_thread_index())
+}
 
 /// Number of threads in the current pool: the pool of the innermost
 /// enclosing [`ThreadPool::install`] or parallel closure, otherwise the

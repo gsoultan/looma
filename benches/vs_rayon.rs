@@ -228,6 +228,38 @@ fn scopes(c: &mut Criterion) {
     group.finish();
 }
 
+/// Background tasks: a burst of them, and one at a time on an idle pool.
+fn spawns(c: &mut Criterion) {
+    use std::sync::mpsc::channel;
+
+    let mut group = c.benchmark_group("spawn");
+    for tasks in [1u64, 1_000] {
+        group.throughput(Throughput::Elements(tasks));
+        macro_rules! bench {
+            ($name:literal, $spawn:path) => {
+                group.bench_function(BenchmarkId::new($name, tasks), |b| {
+                    b.iter(|| {
+                        let (sender, receiver) = channel::<()>();
+                        for i in 0..tasks {
+                            let sender = sender.clone();
+                            $spawn(move || {
+                                small_task(i);
+                                drop(sender);
+                            });
+                        }
+                        drop(sender);
+                        // Fails once the last task has dropped its sender.
+                        assert!(receiver.recv().is_err());
+                    });
+                });
+            };
+        }
+        bench!("rayon", rayon::spawn);
+        bench!("looma", looma::spawn);
+    }
+    group.finish();
+}
+
 fn join(c: &mut Criterion) {
     let mut group = c.benchmark_group("join");
     let data: Vec<u64> = (0..2_000_000).collect();
@@ -699,6 +731,7 @@ criterion_group!(
     skewed,
     batch,
     scopes,
+    spawns,
     join,
     nested,
     iterators,

@@ -26,7 +26,7 @@ rayon's name:
 
 ```toml
 [dependencies]
-rayon = { package = "looma", version = "0.5" }
+rayon = { package = "looma", version = "0.6" }
 ```
 
 This is how three published crates (`tokei`, `fast_image_resize` and
@@ -38,14 +38,14 @@ change.
 
 | | Supported |
 |---|---|
-| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`), `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `LinkedList`, `BinaryHeap`, `Option` and `Result`; `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_chunk_by`, `par_windows`; `par_lines`, `par_split_whitespace`, `par_chars`, `par_char_indices`, `par_bytes` on strings; `par_bridge()` on any sequential iterator |
-| Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `flatten`, `flatten_iter`, `copied`, `cloned`, `inspect`, `update`, `enumerate`, `zip`, `zip_eq`, `chain`, `chunks`, `rev`, `take`, `skip`, `step_by`, `map_init`, `map_with`, `fold`, `fold_with`, `try_fold`, `try_fold_with`, `with_min_len` |
+| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`), `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `LinkedList`, `BinaryHeap`, `Option` and `Result`; `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_chunk_by`, `par_windows`; `par_lines`, `par_split_whitespace`, `par_chars`, `par_char_indices`, `par_bytes` on strings; `par_drain` on `Vec`, `VecDeque`, `HashMap`, `HashSet` and `BinaryHeap`; `par_bridge()` on any sequential iterator |
+| Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `flatten`, `flatten_iter`, `copied`, `cloned`, `inspect`, `update`, `enumerate`, `zip`, `zip_eq`, `chain`, `chunks`, `rev`, `take`, `skip`, `step_by`, `map_init`, `map_with`, `fold`, `fold_with`, `try_fold`, `try_fold_with`, `with_min_len`, `with_max_len`, `positions` |
 | Consumers | `for_each`, `for_each_init`, `for_each_with`, `reduce`, `reduce_with`, `sum`, `product`, `count`, `min`, `max`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `cmp`, `partial_cmp`, `eq`, `ne`, `collect`, `collect_into_vec`, `par_extend`, `unzip`, `partition` |
 | Fallible | `try_for_each`, `try_for_each_init`, `try_for_each_with`, `try_reduce`, `try_reduce_with`, `collect::<Result<_, _>>()`, `collect::<Option<_>>()` |
 | Early exit | `find_any`, `find_first`, `find_last`, `find_map_any`, `find_map_first`, `find_map_last`, `any`, `all`, `position_any`, `position_first`, `position_last` |
 | Collect targets | `Vec`, `String`, `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `BinaryHeap`, `Box<[T]>` |
 | Sorting | `par_sort`, `par_sort_by`, `par_sort_by_key`, `par_sort_by_cached_key`, `par_sort_unstable`, `par_sort_unstable_by`, `par_sort_unstable_by_key` |
-| Other | `join`, `scope` / `Scope::spawn`, `current_num_threads`, `ThreadPool::install`, `ThreadPoolBuilder::num_threads` / `stack_size` / `thread_name` / `start_handler` / `exit_handler` / `build` / `build_global` |
+| Other | `join`, `scope` / `in_place_scope` / `Scope::spawn`, `spawn`, `current_num_threads`, `current_thread_index`, `ThreadPool::install` / `spawn`, `ThreadPoolBuilder::num_threads` / `stack_size` / `thread_name` / `start_handler` / `exit_handler` / `panic_handler` / `build` / `build_global` |
 
 `enumerate`, `zip`, `rev`, `collect_into_vec` and the `position_*` searches
 need an iterator that knows the index of every item, exactly as in rayon:
@@ -54,8 +54,9 @@ use them before `filter`, `filter_map` or `flat_map`, not after.
 ## 3. What is different
 
 * **Only the calls that build something allocate.** `collect`,
-  `par_extend`, `unzip`, `partition`, `chunks`, the stable sorts, `scope`
-  and `par_iter()` on maps, sets, lists and heaps allocate; everything else
+  `par_extend`, `unzip`, `partition`, `chunks`, the stable sorts, `scope`,
+  `spawn`, and `par_iter()` and `par_drain()` on maps, sets, lists and heaps
+  allocate; everything else
   makes no heap allocation. `collect::<Vec<_>>()` allocates the result once when
   the length is known up front (no `filter`, `filter_map` or `flat_map` in
   the chain); after one of those it also allocates one temporary buffer per thread. To
@@ -83,6 +84,16 @@ use them before `filter`, `filter_map` or `flat_map`, not after.
 * **The first caller has priority.** A call from another thread while the
   pool is busy runs on that thread, and pool threads join it only when they
   run out of work in the first call. rayon mixes the work of all callers.
+* **`current_thread_index` is not unique with several callers.** In looma the
+  calling thread does its part of the work, as number 0, so two threads that
+  use one pool at the same time are both 0. So is the thread that `spawn`
+  starts. If your code indexes per-thread data with it, put each entry in a
+  lock, or use `fold` or `map_init`; **never use it to justify `unsafe`
+  access**.
+* **Spawned tasks run in the order they were spawned** (rayon's `spawn_fifo`),
+  and only on threads that no parallel call needs at the moment. Dropping a
+  `ThreadPool` waits for its tasks, where rayon lets them finish by
+  themselves.
 * **The iterator traits are sealed.** You can use every adapter and
   consumer, but not implement `ParallelIterator` for your own type.
   Expose your data as a slice or an index range instead.
@@ -93,17 +104,15 @@ use them before `filter`, `filter_map` or `flat_map`, not after.
 
 | rayon | looma |
 |---|---|
-| `with_max_len` | `par_chunks(n)` caps the size of each piece |
 | `interleave`, `intersperse` | Compute the item from its index: `(0..n).into_par_iter().map(..)` |
-| `positions(p)` | `enumerate().filter_map(..)` |
 | `partition_map` | `map` to a pair of `Option`s and `unzip`, or two passes with `filter_map` |
 | `fold_chunks(n, ..)` | `chunks(n).map(\|chunk\| chunk.into_iter().fold(..))`, or `par_chunks(n)` on a slice |
 | `take_any`, `skip_any`, `*_any_while`, `while_some` | `take`, `skip`, or a `CancelToken` with `with_cancel` |
 | `par_rchunks`, `par_split`, `par_chunk_by_mut` | `par_chunks`, `par_chunk_by`, or `split_at_mut` and `join` |
-| `par_drain(range)` | `drain(range).collect::<Vec<_>>().into_par_iter()` |
+| `par_drain` on a `String` | `drain(range).collect::<Vec<_>>().into_par_iter()` |
 | `try_*` with a closure that returns an `Option` | Return a `Result`, for example with `ok_or(())` |
-| `rayon::spawn` (detached) | `scope` and spawn inside it; looma has no fire-and-forget tasks |
-| `ThreadPoolBuilder::panic_handler` | Panics propagate to the caller; catch them there |
+| `spawn_fifo`, `scope_fifo` | `spawn` already is first in, first out; `scope` promises no order |
+| `yield_now`, `yield_local` | Nothing: do not wait for other tasks inside a task |
 | Implementing `ParallelIterator` | Not possible (the traits are sealed); build on slices or index ranges |
 
 ## 5. Choosing the pool

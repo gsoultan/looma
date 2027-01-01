@@ -12,7 +12,7 @@ call than a general work-stealing scheduler.
 * **Zero allocation per call.** Jobs live on the caller's stack. A
   counting-allocator test enforces it across every API except the few
   that must build something (`collect`, the stable `par_sort`) and
-  `scope`, which boxes its tasks.
+  `scope` and `spawn`, which box their tasks.
 * **Fast dispatch.** Starting a parallel call is one atomic increment;
   small and medium loops run 6–9x faster than on rayon.
 * **Parallel iterators.** `par_iter()`, `map`, `filter`, `fold`, `sum`,
@@ -106,7 +106,7 @@ or add it to `Cargo.toml`:
 
 ```toml
 [dependencies]
-looma = "0.5"
+looma = "0.6"
 ```
 
 Optional features: `stats` (live per-thread counters) and `affinity` (pin
@@ -165,7 +165,9 @@ first error, per-thread scratch buffers, sorts, scopes) are in
 | `join(a, b)` | run two closures in parallel; recursion is parallel at every level |
 | `run_all(&mut [F])` | run a batch of tasks with one wake-up |
 | `scope(\|s\| s.spawn(..))` | spawn tasks of any type that may borrow from the caller; allocates one box per task |
+| `spawn(f)` | start a task in the background and go on; allocates one box |
 | `broadcast(f)` | run `f` once on every thread |
+| `current_thread_index()` | which thread of the pool this is |
 | `with_max_threads(n, f)` | cap the threads used by every call made inside `f` |
 | `for_each_range_cancellable(range, &token, f)` | like `for_each_range`, stops early once `token` is cancelled |
 | `prelude::*` | parallel iterators and sorts: `par_iter`, `par_iter_mut`, `into_par_iter`, `par_chunks`, `par_sort`, ... |
@@ -176,15 +178,15 @@ The global pool has one thread per available core, or as many as the
 environment variable `LOOMA_NUM_THREADS` says.
 The same methods exist on `ThreadPool`, which you configure with
 `ThreadPool::builder()` (thread count, spin budget, stack size, thread
-names, start and exit handlers, and core pinning with the `affinity`
+names, start, exit and panic handlers, and core pinning with the `affinity`
 feature).
 
 ### Parallel iterators
 
 | | |
 |---|---|
-| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`), `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `LinkedList`, `BinaryHeap`, `Option` and `Result`; `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_chunk_by`, `par_windows`; `par_lines`, `par_split_whitespace`, `par_chars`, `par_char_indices`, `par_bytes` on strings; `par_bridge()` on any sequential iterator |
-| Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `flatten`, `flatten_iter`, `copied`, `cloned`, `inspect`, `update`, `enumerate`, `zip`, `zip_eq`, `chain`, `chunks`, `rev`, `take`, `skip`, `step_by`, `map_init`, `map_with`, `fold`, `fold_with`, `try_fold`, `try_fold_with`, `with_min_len`, `with_cancel` |
+| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`), `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `LinkedList`, `BinaryHeap`, `Option` and `Result`; `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_chunk_by`, `par_windows`; `par_lines`, `par_split_whitespace`, `par_chars`, `par_char_indices`, `par_bytes` on strings; `par_drain` on `Vec`, `VecDeque`, `HashMap`, `HashSet` and `BinaryHeap`; `par_bridge()` on any sequential iterator |
+| Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `flatten`, `flatten_iter`, `copied`, `cloned`, `inspect`, `update`, `enumerate`, `zip`, `zip_eq`, `chain`, `chunks`, `rev`, `take`, `skip`, `step_by`, `map_init`, `map_with`, `fold`, `fold_with`, `try_fold`, `try_fold_with`, `with_min_len`, `with_max_len`, `positions`, `with_cancel` |
 | Consumers | `for_each`, `for_each_init`, `for_each_with`, `reduce`, `reduce_with`, `sum`, `product`, `count`, `min`, `max`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `cmp`, `partial_cmp`, `eq`, `ne`, `collect`, `collect_into_vec`, `par_extend`, `unzip`, `partition` |
 | Early exit | `find_any`, `find_first`, `find_last`, `find_map_any`, `find_map_first`, `find_map_last`, `any`, `all`, `position_any`, `position_first`, `position_last`, `try_for_each`, `try_for_each_init`, `try_for_each_with`, `try_reduce`, `try_reduce_with` |
 | Sorting | `par_sort`, `par_sort_by`, `par_sort_by_key`, `par_sort_by_cached_key`, `par_sort_unstable`, `par_sort_unstable_by`, `par_sort_unstable_by_key` |
@@ -310,7 +312,7 @@ For a few tasks of different types, or tasks discovered as you go,
 `scope` spawns closures that may borrow from the caller. Tasks go to the
 deque of the thread that spawns them, where idle threads steal them, so
 thousands of small tasks are fine, and so are scopes inside other parallel
-calls. This is the one API that allocates per task (each is boxed); for
+calls. Each task is boxed, so this allocates; for
 loops and recursive splits, `join` and the iterators stay faster.
 
 ```rust
@@ -320,6 +322,23 @@ looma::scope(|s| {
     s.spawn(|_| checked = validate(&input));
 });
 ```
+
+### Background tasks
+
+`spawn` starts a task that nobody waits for, which must therefore own what
+it uses. Send the result over a channel if you need one.
+
+```rust
+let (sender, receiver) = std::sync::mpsc::channel();
+looma::spawn(move || sender.send(compress(&file)).unwrap());
+```
+
+Tasks start in order, as many at a time as the pool has threads. Parallel
+calls never wait for them: a call goes on without the workers that are busy
+with a task. The first `spawn` starts one extra thread, in place of the
+calling thread, which does not run tasks. Dropping a pool waits for its
+tasks. A panic in a task aborts the process, as in rayon, unless the pool
+has a `panic_handler`.
 
 ### Live stats
 
@@ -350,16 +369,18 @@ src/
 │   ├── join.rs       join
 │   ├── batch.rs      run_all
 │   ├── broadcast.rs  broadcast
-│   ├── scope.rs      scope, Scope::spawn
+│   ├── scope.rs      scope, in_place_scope, Scope::spawn
+│   ├── spawn.rs      spawn
 │   └── cancel.rs     CancelToken, for_each_range_cancellable
 ├── iter/             parallel iterators
 │   ├── mod.rs        traits, consumers, early-exit search
-│   ├── sources.rs    slices, Vec, ranges, chunks, windows
+│   ├── sources.rs    slices, ranges, chunks, windows
+│   ├── moving.rs     Vec by value, par_drain
 │   ├── collections.rs  maps, sets, deques, lists, heaps, Option, Result
 │   ├── text.rs       lines, words and characters of a string
 │   ├── chunk_by.rs   par_chunk_by
 │   ├── adapters.rs   map, filter, zip, take, skip, fold, with_min_len, ...
-│   ├── adapters/     inspect, flatten, chunks, try_fold, *_with
+│   ├── adapters/     inspect, flatten, chunks, positions, try_fold, *_with
 │   ├── collect.rs    collect into collections, Result and Option; par_extend
 │   ├── sort.rs       par_sort_unstable
 │   └── sort/stable.rs  par_sort
@@ -373,6 +394,8 @@ src/
 │   ├── attendance.rs  which workers are asleep or away, so rounds skip them
 │   ├── guests.rs     callers that find the pool busy, and their deques
 │   ├── guest_call.rs  running such a call, and workers helping with it
+│   ├── background.rs  spawned tasks: queue, extra thread, wake-ups
+│   ├── piece_len.rs  bounds on how many items go to a thread at a time
 │   ├── job.rs        type-erased stack job reference
 │   ├── stack_job.rs  stealable stack job for nested calls
 │   ├── stealing.rs   per-thread deques, help loop, nested join
@@ -396,8 +419,8 @@ src/
 ## Limitations
 
 * **Not all of rayon's iterators.** Most sources, adapters and consumers
-  are there, but not, for example, `with_max_len`, `interleave` or
-  `par_drain`. [MIGRATION.md](MIGRATION.md) lists what to write instead.
+  are there, but not, for example, `interleave`, `partition_map` or
+  `take_any`. [MIGRATION.md](MIGRATION.md) lists what to write instead.
 * **`flat_map` splits the outer iterator only.** What one outer item
   expands to is processed on one thread.
 * **Compute only.** looma is for CPU-bound work. It has no async support
@@ -412,7 +435,9 @@ src/
   alone.
 * **A nested `broadcast`, or a call on a different pool** than the one
   running the enclosing closure, runs on the current thread.
-* **`scope` allocates.** Each spawned task is boxed.
+* **`scope` and `spawn` allocate.** Each spawned task is boxed.
+* **`current_thread_index` is not unique** when several threads use one pool
+  at once: each caller is number 0.
 * **`reduce` must be associative and commutative**, because pieces are
   combined in whatever order threads finish. The deterministic variants
   only need associativity.
@@ -433,7 +458,7 @@ Pick looma when parallel calls are frequent and short (per-frame work,
 request handlers, simulation steps), when you need to know that a call
 does not allocate, when idle CPU matters, or when you want deterministic
 float reductions, thread budgets or cancellation. Pick rayon when you
-need its full iterator catalogue, detached tasks (`rayon::spawn`), or a
+need its full iterator catalogue, parallel iterators of your own, or a
 scheduler that has been in production for years.
 Large memory-bound loops and deep recursive `join` perform about the
 same on both. The two can live in one program; each keeps its own
@@ -451,7 +476,7 @@ feature).
 ## Verification
 
 * `cargo test`: unit and integration tests, including panic propagation
-  in every operation, nested calls, concurrent submitters and scopes.
+  in every operation, nested calls, concurrent submitters, scopes and background tasks.
 * `tests/zero_alloc.rs`: a counting global allocator asserts that 200
   rounds of every non-allocating API (parallel iterators, unstable sorts,
   early exits, fallible consumers, cancellation, nested joins, nested
@@ -490,7 +515,7 @@ feature).
 * `cargo +nightly miri test --all-features --lib --test correctness
   --test panics --test nested_join --test nested_loops --test features
   --test par_iter --test iter_methods --test properties --test scope --test sleep_release
-  --test busy_pool`: checks the unsafe code (stack jobs, stolen jobs,
+  --test busy_pool --test spawn --test drain`: checks the unsafe code (stack jobs, stolen jobs,
   disjoint sub-slices, `UnsafeCell` protocols, stable merges). CI also runs the library's tests under Miri
   on Windows, where Miri checks the real `WaitOnAddress` calls; on Linux
   and macOS Miri cannot run the raw OS calls, so there the portable
@@ -518,7 +543,7 @@ Bump `version` in `Cargo.toml`, add the release to `CHANGELOG.md`, merge to
 `main`, then push a matching tag:
 
 ```sh
-git tag v0.5.1 && git push origin v0.5.1
+git tag v0.6.0 && git push origin v0.6.0
 ```
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the

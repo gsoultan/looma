@@ -27,6 +27,13 @@ pub(crate) use merge_slot::MergeSlot;
 pub(crate) use signal::EpochSignal;
 pub(crate) use spin::SpinPolicy;
 
+/// Loom's under loom, which has to know about every lock that threads may
+/// be switched under.
+#[cfg(all(test, loom))]
+pub(crate) use loom::sync::{Mutex, MutexGuard};
+#[cfg(not(all(test, loom)))]
+pub(crate) use std::sync::{Mutex, MutexGuard};
+
 /// Atomics used by code that is model-checked with [loom](https://docs.rs/loom).
 ///
 /// The lock-free scheduler structures and the sleep and wake-up primitives

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-use crate::pool::{self, ThreadPool};
+use crate::pool::{self, PieceLen, ThreadPool};
 use crate::sync::MergeSlot;
 use core::ops::Range;
 
@@ -70,15 +70,15 @@ impl ThreadPool {
         F: Fn(T, Range<usize>) -> T + Sync,
         R: Fn(T, T) -> T + Sync,
     {
-        self.fold_reduce_min(range, 1, identity, fold, reduce)
+        self.fold_reduce_pieces(range, PieceLen::ANY, identity, fold, reduce)
     }
 
-    /// [`fold_reduce`](Self::fold_reduce) with pieces of at least
-    /// `min_len` items.
-    pub(crate) fn fold_reduce_min<T, Id, F, R>(
+    /// [`fold_reduce`](Self::fold_reduce) with pieces of a given
+    /// length.
+    pub(crate) fn fold_reduce_pieces<T, Id, F, R>(
         &self,
         range: Range<usize>,
-        min_len: usize,
+        piece_len: PieceLen,
         identity: Id,
         fold: F,
         reduce: R,
@@ -92,7 +92,7 @@ impl ThreadPool {
         // One slot on the caller's stack. `reduce` runs outside the lock, so
         // user code never runs while it is held.
         let merged = MergeSlot::new();
-        self.split_min(range, min_len, &identity, &fold, &|partial| {
+        self.split(range, piece_len, &identity, &fold, &|partial| {
             let mut partial = partial;
             while let Err((stored, mine)) = merged.put_or_take(partial) {
                 partial = reduce(stored, mine);

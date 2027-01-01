@@ -43,15 +43,13 @@ const GRAINS_PER_PARTICIPANT: usize = 16;
 // The length check is always true on 32-bit targets, where `MAX_ROUND` is
 // `usize::MAX`.
 #[cfg_attr(target_pointer_width = "32", allow(clippy::absurd_extreme_comparisons))]
-pub(crate) fn partition(slots: &[CachePadded<StealRange>], len: usize) -> u32 {
+pub(crate) fn partition(slots: &[CachePadded<StealRange>], len: usize) -> usize {
     debug_assert!(len <= MAX_ROUND);
     let parts = slots.len();
     for (index, slot) in slots.iter().enumerate() {
         slot.set(block_bounds(len, parts, index));
     }
-    let grain = (len / (parts * GRAINS_PER_PARTICIPANT)).max(1);
-    // `grain <= len <= u32::MAX`, so this never saturates.
-    u32::try_from(grain).unwrap_or(u32::MAX)
+    (len / (parts * GRAINS_PER_PARTICIPANT)).max(1)
 }
 
 /// Bounds of block `index` when `len` items are cut into `parts` blocks
@@ -149,7 +147,7 @@ mod tests {
     #[test]
     fn single_participant_visits_everything_once() {
         let slots = slots(4);
-        let grain = partition(&slots, 1000);
+        let grain = partition(&slots, 1000).try_into().unwrap();
         let seen = fold(
             &slots,
             2,
@@ -183,7 +181,7 @@ mod tests {
     #[test]
     fn applies_base_offset() {
         let slots = slots(1);
-        let grain = partition(&slots, 10);
+        let grain = partition(&slots, 10).try_into().unwrap();
         let total = fold(
             &slots,
             0,

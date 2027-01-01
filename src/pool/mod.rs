@@ -6,10 +6,11 @@
 #[cfg(feature = "affinity")]
 mod affinity;
 mod attendance;
+mod background;
 mod builder;
 mod context;
-pub(crate) use context::with_current;
 pub use context::with_max_threads;
+pub(crate) use context::{with_current, with_enclosing};
 pub(crate) use stealing::stolen_jobs_running;
 pub(crate) mod global;
 mod guest_call;
@@ -17,6 +18,7 @@ mod guests;
 mod job;
 #[cfg(feature = "affinity")]
 mod numa;
+mod piece_len;
 mod registry;
 mod round_end;
 mod stack_job;
@@ -30,6 +32,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use builder::{BuildError, ThreadPoolBuilder};
+pub(crate) use piece_len::PieceLen;
 use registry::{Registry, Session};
 
 use crate::sched;
@@ -92,6 +95,17 @@ impl ThreadPool {
         }
     }
 
+    /// The index of the current thread in this pool, or `None` if it is not
+    /// running anything for this pool. See
+    /// [`current_thread_index`](crate::current_thread_index).
+    #[must_use]
+    pub fn current_thread_index(&self) -> Option<usize> {
+        match self.current_participant() {
+            Some(me) => Some(self.registry.thread_index(me)),
+            None => context::is_installed(self).then_some(0),
+        }
+    }
+
     /// The index of the current thread if it is running inside a round or a
     /// guest's call of this pool, as [`Registry::join`] takes it.
     pub(crate) fn current_participant(&self) -> Option<usize> {
@@ -110,12 +124,13 @@ impl ThreadPool {
     /// `fold`, and hands its final state to `finish`. Every index of `range`
     /// is passed to `fold` exactly once.
     ///
-    /// Pieces hold at least `min_len` items (except possibly the last one),
-    /// so ranges of up to `min_len` items run on the calling thread.
-    pub(crate) fn split_min<S, I, F, D>(
+    /// Pieces hold at least `piece_len.min` items (except possibly the last
+    /// one), so ranges of up to that many items run on the calling thread.
+    /// The pieces that are shared out hold at most `piece_len.max` items.
+    pub(crate) fn split<S, I, F, D>(
         &self,
         range: Range<usize>,
-        min_len: usize,
+        piece_len: PieceLen,
         init: &I,
         fold: &F,
         finish: &D,
@@ -128,14 +143,14 @@ impl ThreadPool {
         if len == 0 {
             return;
         }
-        let min_len = min_len.max(1);
+        let min_len = piece_len.min;
         if len > min_len
             && context::max_threads() != Some(1)
             && let Some(me) = self.current_participant()
         {
             // Nested call: the pool is already running a round, so share
             // its threads through the work-stealing deques instead.
-            let leaf = (len / (self.num_threads() * NESTED_LEAVES_PER_THREAD)).max(min_len);
+            let leaf = piece_len.clamp(len / (self.num_threads() * NESTED_LEAVES_PER_THREAD));
             self.split_nested(me, range, leaf, init, fold, finish);
             return;
         }
@@ -154,12 +169,16 @@ impl ThreadPool {
         }
 
         let mut range = range;
-        let leaf = (len / (active * NESTED_LEAVES_PER_THREAD)).max(min_len);
-        let session = self.registry.try_begin(self).or_else(|| {
+        let leaf = piece_len.clamp(len / (active * NESTED_LEAVES_PER_THREAD));
+        let session = self.registry.try_begin().or_else(|| {
             // Another thread is running a call on this pool. Waiting for it
             // would leave this thread idle, so it starts on the work itself.
-            (len / leaf >= FEW_PIECES)
-                .then(|| self.begin_or_start_alone(&mut range, leaf, init, fold, finish))?
+            (len / leaf >= FEW_PIECES).then(|| {
+                // Larger pieces than a worker would take: each one ends
+                // with a look at the lock that all callers share.
+                let piece = piece_len.clamp(2 * leaf);
+                self.begin_or_start_alone(&mut range, piece, init, fold, finish)
+            })?
         });
         let Some(session) = session else {
             self.split_as_guest(range, leaf, helping, init, fold, finish);
@@ -172,8 +191,8 @@ impl ThreadPool {
             #[allow(clippy::unnecessary_min_or_max)]
             let round = (range.end - base).min(sched::MAX_ROUND);
             let slots = session.slots(active);
-            let grain =
-                sched::partition(slots, round).max(u32::try_from(min_len).unwrap_or(u32::MAX));
+            let grain = piece_len.clamp(sched::partition(slots, round));
+            let grain = u32::try_from(grain).unwrap_or(u32::MAX);
             session.run(helping.max(active), &|me| {
                 if me >= active {
                     return;
@@ -233,16 +252,13 @@ impl ThreadPool {
     fn begin_or_start_alone<S>(
         &self,
         range: &mut Range<usize>,
-        leaf: usize,
+        piece: usize,
         init: &impl Fn() -> S,
         fold: &impl Fn(S, Range<usize>) -> S,
         finish: &impl Fn(S),
     ) -> Option<Session<'_>> {
         self.install(|| {
             let started = Instant::now();
-            // Larger pieces than a worker would take: each one ends with a
-            // look at the lock that all callers share.
-            let piece = 2 * leaf;
             let mut state = init();
             let session = loop {
                 let piece = range.start..range.end.min(range.start + piece);
@@ -252,7 +268,7 @@ impl ThreadPool {
                 if range.start == range.end {
                     break None;
                 }
-                let session = self.registry.try_begin(self);
+                let session = self.registry.try_begin();
                 if session.is_some() || started.elapsed() >= GUEST_WORKS_ALONE {
                     break session;
                 }
@@ -281,7 +297,7 @@ impl ThreadPool {
         if range.is_empty() {
             return;
         }
-        match self.registry.guest(self, active) {
+        match self.registry.guest(active) {
             Some(guest) => guest.run(|me| {
                 if range.len() / leaf < FEW_PIECES {
                     self.split_all(range, leaf, init, fold, finish);
@@ -294,7 +310,7 @@ impl ThreadPool {
         }
     }
 
-    /// [`split_min`](Self::split_min) for a call made by the thread with
+    /// [`split`](Self::split) for a call made by the thread with
     /// index `me` from inside a round or a guest's call: lazy binary
     /// splitting on top of nested `join`.
     ///
@@ -369,7 +385,13 @@ fn middle(range: &Range<usize>, leaf: usize) -> usize {
 impl Drop for ThreadPool {
     fn drop(&mut self) {
         self.registry.terminate();
-        for worker in self.workers.drain(..) {
+        if self.current_thread_index().is_some() {
+            // A task had the last handle. This thread would wait for itself,
+            // or for one that waits for it, so let them all go: they still
+            // finish the tasks that are left.
+            return;
+        }
+        for worker in self.workers.drain(..).chain(self.registry.stand_in()) {
             // Workers catch panics from user code, so a join error would mean
             // a bug in the runtime; there is nothing useful to do with it here.
             let _ = worker.join();

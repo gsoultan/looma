@@ -44,11 +44,11 @@ impl ThreadPool {
             // not the global one.
             return self.install(|| (a(), b()));
         }
-        let Some(session) = self.registry().try_begin(self) else {
+        let Some(session) = self.registry().try_begin() else {
             // Another thread is running a call on this pool. Rather than
             // wait for it, run `a` here and offer `b` to workers that the
             // other call leaves idle.
-            return match self.registry().guest(self, active) {
+            return match self.registry().guest(active) {
                 Some(guest) => guest.run(|me| self.registry().join(me, a, b)),
                 // More callers than the pool has room for. The pool is
                 // installed, so calls made inside `a` and `b` still use it.

@@ -48,7 +48,7 @@ impl ThreadPool {
             return;
         }
         self.registry()
-            .begin(self)
+            .begin()
             .run_on_all(num_participants, &|index| {
                 f(BroadcastContext {
                     index,

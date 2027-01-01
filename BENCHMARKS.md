@@ -187,6 +187,22 @@ rayon in every row but the first.
 | task tree, 2^10 leaves | 477 µs | 395 µs | **1.21x faster** |
 | task tree, 2^13 leaves | 3.20 ms | 2.50 ms | **1.28x faster** |
 
+### Background tasks
+
+`rayon::spawn` against `looma::spawn`, until the last task has run, on the
+4-core VM (`cargo run --release --example compare`, two runs). A task takes
+about 1 µs.
+
+| Tasks | rayon | looma | looma vs rayon |
+|---|---|---|---|
+| 1 | 30.1 to 30.9 µs | 12.8 to 13.5 µs | **2.3x faster** |
+| 1,000 | 856 to 914 µs | 604 to 822 µs | **1.1 to 1.4x faster** |
+| CPU time of 100 tasks, one per millisecond | 9.1 to 10.2 ms | 5.5 to 5.6 ms | **1.7x less** |
+
+A single task on a pool that is asleep wakes one thread, and only one. Each
+`spawn` allocates one box in both libraries; rayon also allocates a block for
+its queue now and then.
+
 ### Three published crates
 
 `fast_image_resize` 6.2.0, `blake3` 1.8.9 and `tokei` 15.0.0, each built
