@@ -228,17 +228,24 @@ where
     let written = AtomicUsize::new(0);
     pool::with_current(|pool| {
         pool.for_each_range_min(0..len, iter.min_len(Internal), |range: Range<usize>| {
-            let mut count = 0;
+            let (start, room) = (range.start, range.len());
             // SAFETY: the pool passes every index exactly once, and `iter`
             // is borrowed from the consumer that owns it.
-            let items = unsafe { iter.piece(Internal, range.clone()) };
-            for (index, item) in range.zip(items) {
-                // SAFETY: `index < len <= capacity`, and each index belongs
-                // to exactly one piece, so this slot is in bounds and
-                // written by this thread only.
-                unsafe { buffer.get().add(index).write(item) };
-                count += 1;
-            }
+            let items = unsafe { iter.piece(Internal, range) };
+            // `fold`, not a `for` loop: adapters such as `chain` only get a
+            // tight inner loop that way.
+            let count = items.fold(0, |count, item| {
+                // Not checked in release builds, where it would keep simple
+                // loops from being vectorized.
+                debug_assert!(count < room, "a piece yielded more items than its length");
+                // SAFETY: an exact iterator yields at most one item per
+                // index of the piece (see `ParallelIterator::EXACT`, which
+                // only this crate can set), so `start + count` is in this
+                // piece's range. That is within `0..len` and belongs to no
+                // other piece: the slot is in bounds and written only here.
+                unsafe { buffer.get().add(start + count).write(item) };
+                count + 1
+            });
             // Relaxed: read after the call returns, which happens after
             // every thread finished.
             written.fetch_add(count, Ordering::Relaxed);

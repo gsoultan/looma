@@ -139,8 +139,12 @@ impl ThreadPool {
             self.split_nested(me, range, leaf, init, fold, finish);
             return;
         }
-        // No point waking more threads than there are pieces.
-        let active = self.parallelism().min(len.div_ceil(min_len));
+        let threads = self.parallelism();
+        // No point giving work to more threads than there are pieces.
+        let active = threads.min(len.div_ceil(min_len));
+        // But a few items may be long and make parallel calls of their own,
+        // so without a minimum length the other threads stand by to help.
+        let helping = if min_len == 1 { threads } else { active };
         // Work done on this thread outside a round runs with the pool
         // installed, so calls made inside `fold` use this pool, not the
         // global one.
@@ -158,7 +162,7 @@ impl ThreadPool {
                 .then(|| self.begin_or_start_alone(&mut range, leaf, init, fold, finish))?
         });
         let Some(session) = session else {
-            self.split_as_guest(range, leaf, active, init, fold, finish);
+            self.split_as_guest(range, leaf, helping, init, fold, finish);
             return;
         };
         let active = active.min(range.len().div_ceil(min_len));
@@ -170,7 +174,10 @@ impl ThreadPool {
             let slots = session.slots(active);
             let grain =
                 sched::partition(slots, round).max(u32::try_from(min_len).unwrap_or(u32::MAX));
-            session.run(active, &|me| {
+            session.run(helping.max(active), &|me| {
+                if me >= active {
+                    return;
+                }
                 let counters = self.registry.counters(me);
                 let near = self.registry.node_peers(me);
                 finish(sched::fold(

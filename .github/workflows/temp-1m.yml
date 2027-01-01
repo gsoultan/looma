@@ -1,0 +1,33 @@
+name: Temporary 1M comparison
+on:
+  push:
+    branches: [claude/project-thread-mjfz0h]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: |
+          lscpu | grep -E "Model name|Thread|Core|L2|L3"
+          build() { cargo bench --bench vs_rayon --no-run --target-dir target/$1 2>&1 | tail -1; cp $(ls target/$1/release/build/looma/*/out/vs_rayon-* target/$1/release/deps/vs_rayon-* 2>/dev/null | grep -v '\.' | head -1) bin-$1; }
+          build new
+          RUSTFLAGS="-C llvm-args=-align-loops=64" build aligned
+          sed -i 's/GRAINS_PER_PARTICIPANT: usize = 16/GRAINS_PER_PARTICIPANT: usize = 4/' src/sched/mod.rs; build grain4
+          sed -i 's/GRAINS_PER_PARTICIPANT: usize = 4/GRAINS_PER_PARTICIPANT: usize = 1/' src/sched/mod.rs; build grain1
+          git checkout -q v0.5.0 -- src; build old
+          for i in 1 2 3; do for b in old new aligned grain4 grain1; do
+            CRITERION_HOME=/tmp/c ./bin-$b --bench --noplot --warm-up-time 0.3 --measurement-time 0.7 --sample-size 15 '(tall_2x1000000/(rayon|looma)|(par_iter/.*|par_iter_combining/[a-z_]*)/(looma|rayon|rayon_iter)/1000000|join/flat)' 2>/dev/null | grep "time:" -B1 | grep -v '^--' | tr -s ' \n' ' ' | sed 's/\] /\]\n/g' | awk -v b=$b '{print "R", $1,b,$5,$6}'
+          done; done
