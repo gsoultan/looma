@@ -6,8 +6,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.1] - 2027-01-01
+
+### Changed
+
+- `for_each` on slices, `for_each_mut` and `collect` into a `Vec` run loops
+  that the compiler can vectorize. They used to run item by item, which made
+  `map` + `collect` and `par_iter_mut().for_each` of 1M cheap items slower than
+  rayon's on machines with two threads per core.
+- `chain` + `collect` of 1M items is 1.7 to 4.7 times as fast as in 0.5.0 on
+  GitHub's machines, and `flat_map` over short ranges 1.7 to 2.1 times. Both
+  were slower than rayon's.
+
+### Fixed
+
+- A loop over fewer items than threads left the other threads idle, even when
+  its items made parallel calls of their own: two long rows with a parallel
+  loop each ran on two threads, however many the pool had. The other threads
+  now help with the inner calls. Thread budgets still hold.
+
 ### Internal
 
+- The nightly workflow lists looma's times against rayon's and warns where
+  rayon is more than 10% faster (`scripts/vs-rayon.py`).
 - The nightly benchmark comparison aligns loops in both builds, so that where
   the compiler happens to place a benchmark's own loop no longer looks like a
   change in looma. This is what made `join/flat` seem slower in 0.5.0.
@@ -295,7 +316,8 @@ First release.
 - No heap allocation per parallel call, checked by a counting-allocator
   test; unsafe code checked with Miri, lock-free structures with loom.
 
-[Unreleased]: https://github.com/gsoultan/looma/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/gsoultan/looma/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/gsoultan/looma/releases/tag/v0.5.1
 [0.5.0]: https://github.com/gsoultan/looma/releases/tag/v0.5.0
 [0.4.1]: https://github.com/gsoultan/looma/releases/tag/v0.4.1
 [0.4.0]: https://github.com/gsoultan/looma/releases/tag/v0.4.0

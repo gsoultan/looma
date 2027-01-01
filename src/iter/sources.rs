@@ -965,8 +965,12 @@ macro_rules! range_iter {
                 self.integers(&range)
             }
 
+            // An exclusive range with an offset, because an inclusive one
+            // checks for its last item in every step, which `flat_map` over
+            // many short ranges feels. Exact as in `integers`.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_lossless)]
             fn into_seq(self, _: Internal) -> impl Iterator<Item = $int> {
-                self.integers(&(0..self.len))
+                (0..self.len).map(move |index| self.start.wrapping_add(index as $int))
             }
         }
 
