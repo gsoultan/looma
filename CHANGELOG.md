@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-01
+
+### Added
+
+- Parallel iterators over your own collections, in the new module
+  `iter::plumbing`. Implement one of four traits, none of which needs `unsafe`
+  code: `MapItem` for items of another iterator in another form, `Source` for
+  data that is read through a shared reference, `Producer` for data that can be
+  cut at an index, and `UnindexedProducer` for data that can only be cut
+  somewhere. The first two neither allocate nor take a lock.
+- rayon's `Producer` implementations work unchanged. `MIGRATION.md` shows what
+  the others become.
+
 ## [0.6.0] - 2027-01-01
 
 ### Added

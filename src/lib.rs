@@ -107,6 +107,7 @@
 //! | Once on every thread | [`broadcast`] |
 //! | Cap the threads a region may use | [`with_max_threads`] |
 //! | Iterator chains (`map`, `filter`, `sum`, `collect`, ...) | [`prelude`] |
+//! | Iterator chains over your own collection | [`iter::plumbing`] |
 //! | Sort a slice | `par_sort`, `par_sort_unstable` on [`iter::ParallelSliceMut`] |
 //! | Stop at the first error | `try_for_each`, `try_reduce`, or `collect` into `Result` |
 //! | Stop at the first match | `find_any`, `find_first`, `any`, `all`, `position_first` on [`iter::ParallelIterator`] |

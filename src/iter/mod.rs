@@ -50,8 +50,10 @@
 //! [`take`](IndexedParallelIterator::take),
 //! [`skip`](IndexedParallelIterator::skip) and
 //! [`step_by`](IndexedParallelIterator::step_by). Any sequential iterator
-//! can be a source too, through [`par_bridge`](ParallelBridge::par_bridge). See `MIGRATION.md` in the
-//! repository for what is not supported and how to rewrite it.
+//! can be a source too, through [`par_bridge`](ParallelBridge::par_bridge), and
+//! so can your own collections, through the traits in [`plumbing`]. See
+//! `MIGRATION.md` in the repository for what is not supported and how to
+//! rewrite it.
 //!
 //! ## Which pool runs it
 //!
@@ -65,6 +67,7 @@ mod chunk_by;
 mod collect;
 mod collections;
 mod moving;
+pub mod plumbing;
 mod sort;
 mod sources;
 mod text;
@@ -91,7 +94,7 @@ pub use text::{CharIndices, Chars, Lines, ParallelString, SplitWhitespace};
 
 use crate::CancelToken;
 use crate::pool::{self, PieceLen};
-use sealed::Internal;
+use sealed::{Exact, Internal};
 
 /// Keeps the traits' internal methods out of reach of other crates.
 mod sealed {
@@ -102,6 +105,30 @@ mod sealed {
     #[derive(Clone, Copy, Debug)]
     #[allow(unreachable_pub)]
     pub struct Internal;
+
+    /// Whether an iterator yields exactly one item per base index.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[allow(unreachable_pub)]
+    pub enum Exact {
+        /// Not in general.
+        No,
+        /// Another crate promised it in safe code, so that `unsafe` code
+        /// must not rely on it.
+        Promised,
+        /// `unsafe` code may rely on it.
+        Yes,
+    }
+
+    impl Exact {
+        /// For an iterator made of two others.
+        pub(crate) const fn and(self, other: Self) -> Self {
+            match (self, other) {
+                (Self::No, _) | (_, Self::No) => Self::No,
+                (Self::Promised, _) | (_, Self::Promised) => Self::Promised,
+                (Self::Yes, Self::Yes) => Self::Yes,
+            }
+        }
+    }
 }
 
 /// Base items searched between two checks of the shared "found" flag by
@@ -152,9 +179,9 @@ impl<I: ParallelIterator> IntoParallelIterator for I {
 /// See the [module docs](self) for an overview.
 ///
 /// The trait is sealed: its implementations are the sources and adapters
-/// in this module, and other crates cannot add their own. To process
-/// another collection, collect references to its items into a `Vec` or
-/// use an index range.
+/// in this module. To iterate over a collection of your own, implement one
+/// of the small traits in [`plumbing`], which turn into a
+/// `ParallelIterator`.
 ///
 /// ```compile_fail
 /// use looma::prelude::*;
@@ -172,7 +199,7 @@ pub trait ParallelIterator: Sized + Sync {
     /// Whether the iterator yields exactly one item per base index, in
     /// index order. Lets `collect` write straight into its destination.
     #[doc(hidden)]
-    const EXACT: bool = false;
+    const EXACT: Exact = Exact::No;
 
     /// Number of base indices of the source.
     #[doc(hidden)]

@@ -106,7 +106,7 @@ or add it to `Cargo.toml`:
 
 ```toml
 [dependencies]
-looma = "0.6"
+looma = "0.7"
 ```
 
 Optional features: `stats` (live per-thread counters) and `affinity` (pin
@@ -185,7 +185,7 @@ feature).
 
 | | |
 |---|---|
-| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`), `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `LinkedList`, `BinaryHeap`, `Option` and `Result`; `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_chunk_by`, `par_windows`; `par_lines`, `par_split_whitespace`, `par_chars`, `par_char_indices`, `par_bytes` on strings; `par_drain` on `Vec`, `VecDeque`, `HashMap`, `HashSet` and `BinaryHeap`; `par_bridge()` on any sequential iterator |
+| Sources | `par_iter()`, `par_iter_mut()`, `into_par_iter()` on slices, `Vec`, arrays, integer ranges (`a..b` and `a..=b`, up to `u128`/`i128`), `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `VecDeque`, `LinkedList`, `BinaryHeap`, `Option` and `Result`; `par_chunks`, `par_chunks_mut`, `par_chunks_exact`, `par_chunks_exact_mut`, `par_chunk_by`, `par_windows`; `par_lines`, `par_split_whitespace`, `par_chars`, `par_char_indices`, `par_bytes` on strings; `par_drain` on `Vec`, `VecDeque`, `HashMap`, `HashSet` and `BinaryHeap`; `par_bridge()` on any sequential iterator; your own collections, through [`iter::plumbing`](https://docs.rs/looma/latest/looma/iter/plumbing/) |
 | Adapters | `map`, `filter`, `filter_map`, `flat_map`, `flat_map_iter`, `flatten`, `flatten_iter`, `copied`, `cloned`, `inspect`, `update`, `enumerate`, `zip`, `zip_eq`, `chain`, `chunks`, `rev`, `take`, `skip`, `step_by`, `map_init`, `map_with`, `fold`, `fold_with`, `try_fold`, `try_fold_with`, `with_min_len`, `with_max_len`, `positions`, `with_cancel` |
 | Consumers | `for_each`, `for_each_init`, `for_each_with`, `reduce`, `reduce_with`, `sum`, `product`, `count`, `min`, `max`, `min_by`, `max_by`, `min_by_key`, `max_by_key`, `cmp`, `partial_cmp`, `eq`, `ne`, `collect`, `collect_into_vec`, `par_extend`, `unzip`, `partition` |
 | Early exit | `find_any`, `find_first`, `find_last`, `find_map_any`, `find_map_first`, `find_map_last`, `any`, `all`, `position_any`, `position_first`, `position_last`, `try_for_each`, `try_for_each_init`, `try_for_each_with`, `try_reduce`, `try_reduce_with` |
@@ -376,6 +376,8 @@ src/
 │   ├── mod.rs        traits, consumers, early-exit search
 │   ├── sources.rs    slices, ranges, chunks, windows
 │   ├── moving.rs     Vec by value, par_drain
+│   ├── plumbing.rs   iterators over your own collections
+│   ├── plumbing/     one module per trait: MapItem, Source, Producer, UnindexedProducer
 │   ├── collections.rs  maps, sets, deques, lists, heaps, Option, Result
 │   ├── text.rs       lines, words and characters of a string
 │   ├── chunk_by.rs   par_chunk_by
@@ -543,7 +545,7 @@ Bump `version` in `Cargo.toml`, add the release to `CHANGELOG.md`, merge to
 `main`, then push a matching tag:
 
 ```sh
-git tag v0.6.0 && git push origin v0.6.0
+git tag v0.7.0 && git push origin v0.7.0
 ```
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the

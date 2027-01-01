@@ -6,7 +6,7 @@
 use core::ops::Range;
 use std::sync::{Mutex, PoisonError};
 
-use super::{IndexedParallelIterator, Internal, ParallelIterator};
+use super::{Exact, IndexedParallelIterator, Internal, ParallelIterator};
 
 /// A value that every piece of work gets a clone of. The mutex lets several
 /// threads clone a value that is `Send` but not `Sync`; it is taken once per
@@ -66,7 +66,7 @@ where
     F: Fn(&mut T, I::Item) -> R + Sync,
 {
     type Item = R;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     super::forward_len!();
 
