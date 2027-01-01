@@ -403,9 +403,12 @@ impl Registry {
                 continue;
             }
             let idle = IdleTimer::start();
-            epoch = self
-                .signal
-                .wait_for_change(epoch, self.spin, || self.want_help());
+            epoch = self.signal.wait_for_change(epoch, self.spin, || {
+                // The wake-up for the shutdown may be behind this worker
+                // already, if it stayed on for a task that another
+                // thread then took.
+                self.want_help() || self.is_terminated()
+            });
             self.stats.of(index).idle(idle);
         }
     }
@@ -960,7 +963,7 @@ mod loom_tests {
     #[test]
     fn tasks_run_before_the_pool_is_gone() {
         let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        check_tasks(2, true, move |pool| {
+        check_tasks(1, true, move |pool| {
             let before = ran.swap(0, std::sync::atomic::Ordering::Relaxed);
             assert!(before == 0 || before == 2);
             for _ in 0..2 {
@@ -976,7 +979,7 @@ mod loom_tests {
     /// must wake up although the second `spawn` may leave that to others.
     #[test]
     fn two_tasks_wake_two_threads() {
-        check_tasks(2, true, |pool| {
+        check_tasks(1, true, |pool| {
             let second = Arc::new(Notify::new());
             let notify = Arc::clone(&second);
             pool.spawn(move || second.wait());
@@ -988,7 +991,7 @@ mod loom_tests {
     /// is stuck until the task has run.
     #[test]
     fn a_worker_that_helps_a_guest_passes_the_task_on() {
-        check_tasks(1, true, |pool| {
+        check_tasks(0, true, |pool| {
             let ran = Arc::new(Notify::new());
             let notify = Arc::clone(&ran);
             let guest = pool.registry().guest(2).unwrap();

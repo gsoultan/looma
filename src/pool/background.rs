@@ -253,7 +253,10 @@ impl Registry {
             epoch = self
                 .background
                 .signal
-                .wait_for_change(epoch, self.spin, || self.background.has_tasks());
+                .wait_for_change(epoch, self.spin, || {
+                    // The second for the same reason as in `worker_main`.
+                    self.background.has_tasks() || self.is_terminated()
+                });
         }
     }
 }
