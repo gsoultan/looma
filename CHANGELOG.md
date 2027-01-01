@@ -6,6 +6,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
+### Added
+
+- `spawn` and `ThreadPool::spawn`: tasks in the background, which nobody
+  waits for. They run on threads that no parallel call needs, at most as many
+  at a time as the pool has threads, and never hold up a call. The first one
+  starts an extra thread. Each allocates one box. `ThreadPoolBuilder` has a
+  `panic_handler` for them; without one, a panic in a task aborts the process.
+- `current_thread_index` and `ThreadPool::current_thread_index`. Unlike in
+  rayon, the number is not unique when several threads use one pool at once.
+- `par_drain` on `Vec` (which allocates nothing), `VecDeque`, `HashMap`,
+  `HashSet` and `BinaryHeap`.
+- `with_max_len`, for loops with a few items that take far longer than the
+  rest.
+- `positions`, and `in_place_scope` for closures that are not `Send`.
+
 ## [0.5.1] - 2027-01-01
 
 ### Changed

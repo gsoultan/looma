@@ -9,7 +9,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -158,6 +158,53 @@ fn batch_row(data: &[u64]) {
     );
 }
 
+/// Background tasks of about 1 µs each, and a wait until all have run.
+fn run_spawned(tasks: u64, spawn: impl Fn(Box<dyn FnOnce() + Send>)) {
+    static LEFT: AtomicU64 = AtomicU64::new(0);
+    LEFT.store(tasks, Ordering::Relaxed);
+    let caller = thread::current();
+    for i in 0..tasks {
+        let caller = caller.clone();
+        spawn(Box::new(move || {
+            black_box((0..2_000).fold(i, |x, y| black_box(x ^ y)));
+            if LEFT.fetch_sub(1, Ordering::AcqRel) == 1 {
+                caller.unpark();
+            }
+        }));
+    }
+    while LEFT.load(Ordering::Acquire) != 0 {
+        thread::park();
+    }
+}
+
+fn spawn_rows() {
+    for (name, tasks, iterations) in [
+        ("spawn 1 task", 1, 10_000),
+        ("spawn 1,000 tasks", 1_000, 200),
+    ] {
+        row(
+            name,
+            iterations,
+            || run_spawned(tasks, rayon::spawn),
+            || run_spawned(tasks, looma::spawn),
+        );
+    }
+    // Far enough apart that the pool falls asleep each time.
+    let paced = |spawn: &dyn Fn(Box<dyn FnOnce() + Send>)| {
+        burst_cpu(|| {
+            run_spawned(1, spawn);
+            thread::sleep(Duration::from_millis(1));
+        })
+    };
+    let rayon_cpu = paced(&|task| rayon::spawn(task));
+    let looma_cpu = paced(&|task| looma::spawn(task));
+    println!(
+        "\nCPU for 100 spawned tasks, one per millisecond: \
+         rayon {rayon_cpu:.2?}, looma {looma_cpu:.2?}"
+    );
+}
+
+#[allow(clippy::too_many_lines)] // one block per workload
 fn main() {
     // Start both global pools before measuring anything.
     rayon::join(|| (), || ());
@@ -257,6 +304,7 @@ fn main() {
     );
 
     batch_row(&medium);
+    spawn_rows();
 
     let rayon_burst = burst_cpu(|| {
         black_box(small.par_iter().sum::<u64>());

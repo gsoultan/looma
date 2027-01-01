@@ -5,7 +5,7 @@
 
 use core::ops::Range;
 
-use super::{IndexedParallelIterator, Internal, ParallelIterator};
+use super::{IndexedParallelIterator, Internal, ParallelIterator, PieceLen};
 
 /// See [`IndexedParallelIterator::chunks`].
 #[derive(Clone, Debug)]
@@ -37,8 +37,8 @@ impl<I: IndexedParallelIterator> ParallelIterator for ItemChunks<I> {
         self.base.base_len(Internal).div_ceil(self.size)
     }
 
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal).div_ceil(self.size)
+    fn piece_len(&self, _: Internal) -> PieceLen {
+        self.base.piece_len(Internal).div_ceil(self.size)
     }
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = Self::Item> {

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Gembit Soultan Shirazi <gembit.soultan@gmail.com>
 // SPDX-License-Identifier: MIT
 
-//! Scoped tasks of different shapes: the one part of looma that allocates.
+//! Scoped tasks of different shapes. Each one is allocated.
 
 use core::marker::PhantomData;
 use std::panic::{RefUnwindSafe, UnwindSafe};
@@ -66,7 +66,7 @@ impl ThreadPool {
     /// by tasks) have finished.
     ///
     /// Tasks may borrow from the caller's stack. Each spawn boxes its task,
-    /// so this is the one looma API that allocates per task; see [`Scope`].
+    /// so this allocates per task, unlike most of looma; see [`Scope`].
     ///
     /// ```
     /// let pool = looma::ThreadPool::builder().num_threads(2).build()?;
@@ -90,6 +90,30 @@ impl ThreadPool {
         OP: FnOnce(&Scope<'scope>) -> R + Send,
         R: Send,
     {
+        self.in_place_scope(op)
+    }
+
+    /// Like [`scope`](Self::scope), for a closure and a result that are not
+    /// `Send`. `op` always runs on the calling thread. (So it does in
+    /// `scope`, but there that is not a promise.)
+    ///
+    /// ```
+    /// use std::rc::Rc;
+    ///
+    /// let pool = looma::ThreadPool::builder().num_threads(2).build()?;
+    /// let name = Rc::new("not Send");
+    /// let mut doubled = 0;
+    /// let name = pool.in_place_scope(|s| {
+    ///     s.spawn(|_| doubled = 21 * 2);
+    ///     name
+    /// });
+    /// assert_eq!((*name, doubled), ("not Send", 42));
+    /// # Ok::<(), looma::BuildError>(())
+    /// ```
+    pub fn in_place_scope<'scope, OP, R>(&self, op: OP) -> R
+    where
+        OP: FnOnce(&Scope<'scope>) -> R,
+    {
         let run = || {
             self.run_task_scope(|tasks| {
                 // SAFETY: `Scope` is a transparent wrapper of `TaskScope`.
@@ -103,9 +127,50 @@ impl ThreadPool {
         } else {
             // Starts a call with nothing in it for the other threads, which
             // therefore look for tasks to steal.
-            self.join(run, || ()).0
+            //
+            // SAFETY: `join` runs its first closure on the calling thread
+            // and returns its result there, so neither changes threads.
+            let run = unsafe { AssertSend::new(run) };
+            self.join(|| run.call(), || ()).0.into_inner()
         }
     }
+}
+
+/// A value that counts as `Send` although it may not be.
+struct AssertSend<T>(T);
+
+// SAFETY: see `new`.
+unsafe impl<T> Send for AssertSend<T> {}
+
+impl<T> AssertSend<T> {
+    /// # Safety
+    ///
+    /// The value, and what [`call`](Self::call) returns, must stay on the
+    /// current thread.
+    unsafe fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    fn into_inner(self) -> T {
+        self.0
+    }
+
+    fn call<R>(self) -> AssertSend<R>
+    where
+        T: FnOnce() -> R,
+    {
+        AssertSend((self.0)())
+    }
+}
+
+/// Like [`scope`], for a closure and a result that are not `Send`.
+///
+/// See [`ThreadPool::in_place_scope`].
+pub fn in_place_scope<'scope, OP, R>(op: OP) -> R
+where
+    OP: FnOnce(&Scope<'scope>) -> R,
+{
+    pool::with_current(|pool| pool.in_place_scope(op))
 }
 
 /// Runs `op` with a [`Scope`] on the current pool.

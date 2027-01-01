@@ -4,7 +4,6 @@
 //! Running a guest's call (see [`Guests`](super::guests::Guests)): the
 //! caller's side, and the side of the workers that help it.
 
-use super::ThreadPool;
 use super::attendance::Place;
 use super::context::NestedGuard;
 use super::registry::Registry;
@@ -23,22 +22,21 @@ pub(crate) struct Guest<'r> {
 }
 
 impl Registry {
-    /// Starts a call made through `pool`, a handle to this registry, while
-    /// another caller has the pool. At most `active` threads run it,
-    /// including the caller. Returns `None` if there are too many guests.
-    pub(crate) fn guest<'r>(&'r self, pool: &'r ThreadPool, active: usize) -> Option<Guest<'r>> {
+    /// Starts a call while another caller has the pool. At most `active`
+    /// threads run it, including the caller. Returns `None` if there are too
+    /// many guests.
+    pub(crate) fn guest(&self, active: usize) -> Option<Guest<'_>> {
         debug_assert!(active > 1);
         let lane = self.guests.enter(active - 1)?;
-        self.set_owner(pool);
         Some(Guest {
             registry: self,
             lane,
         })
     }
 
-    /// Runs one job of some guest on worker `index`, unless the pool needs
-    /// the worker first. `from` is where the worker is; returns where it is
-    /// afterwards.
+    /// Runs one job of some guest on worker `index`, or if there is none the
+    /// tasks that wait in the queue, until the pool needs the worker. `from`
+    /// is where the worker is; returns where it is afterwards.
     pub(super) fn help_guest(&self, index: usize, from: Place) -> Place {
         self.attendance.leave(index, from);
         // The epoch first: a submitter that did not see this worker away has
@@ -51,7 +49,8 @@ impl Registry {
             Place::Between(round) => self.round() != round,
         };
         if !needed() {
-            self.guests.help(index, |job| {
+            let helped = self.guests.help(index, |job| {
+                self.pass_on_tasks();
                 // Inside the job this thread is a member of the party.
                 let _nested = NestedGuard::enter(self, self.participants() + index);
                 self.stats.of(index).job_steal();
@@ -71,6 +70,9 @@ impl Registry {
                     }
                 }
             });
+            if !helped {
+                self.run_tasks(index, needed);
+            }
         }
         self.attendance.come_back(index)
     }

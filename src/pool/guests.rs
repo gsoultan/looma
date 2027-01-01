@@ -52,7 +52,11 @@ pub(crate) struct Guests {
     lanes: Box<[CachePadded<JobDeque<JobHeader>>]>,
     /// The party each worker is in.
     serving: Box<[CachePadded<AtomicU32>]>,
+    /// First those that guests take, then one for every thread of the pool,
+    /// for the tasks it runs (see [`Background`](super::background::Background)).
     parties: Box<[CachePadded<Party>]>,
+    /// How many of them are for guests.
+    unowned: usize,
     /// Parties in use, so that idle workers of a pool without guests check
     /// one word that nobody writes.
     present: CachePadded<AtomicU32>,
@@ -61,10 +65,15 @@ pub(crate) struct Guests {
 impl Guests {
     pub(crate) fn new(participants: usize) -> Self {
         // A pool without workers never has guests.
-        let parties = if participants > 1 && !cfg!(all(test, loom)) {
+        let unowned = if participants > 1 && !cfg!(all(test, loom)) {
             MIN_GUESTS.max(2 * participants)
         } else {
             MIN_GUESTS * usize::from(participants > 1)
+        };
+        let parties = if participants > 1 {
+            unowned + participants
+        } else {
+            0
         };
         let lanes = if parties > 0 {
             participants + parties
@@ -88,6 +97,7 @@ impl Guests {
                     })
                 })
                 .collect(),
+            unowned,
             present: CachePadded::new(AtomicU32::new(0)),
         }
     }
@@ -99,20 +109,44 @@ impl Guests {
     /// Takes a free party that up to `max_helpers` workers may join, and
     /// returns its guest's lane, or `None` if there are too many guests.
     pub(crate) fn enter(&self, max_helpers: usize) -> Option<usize> {
-        let party = self.parties.iter().position(|party| {
+        let party = self.parties[..self.unowned].iter().position(|party| {
             !party.taken.load(Ordering::Relaxed)
                 && party
                     .taken
                     .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
         })?;
+        Some(self.open(party, max_helpers))
+    }
+
+    /// Takes the party of the pool's thread `index`, whose tasks all workers
+    /// may help with, and returns its lane. `None` in a pool without workers.
+    pub(crate) fn enter_own(&self, index: usize) -> Option<usize> {
+        if self.parties.is_empty() {
+            return None;
+        }
+        let party = self.unowned + index;
+        // Only this thread ever takes or leaves it.
+        self.parties[party].taken.store(true, Ordering::Relaxed);
+        Some(self.open(party, self.workers() - 1))
+    }
+
+    fn open(&self, party: usize, max_helpers: usize) -> usize {
         let max_helpers = u32::try_from(max_helpers).unwrap_or(u32::MAX);
         self.parties[party]
             .max_helpers
             .store(max_helpers, Ordering::Relaxed);
         // Release: a worker that sees the guest sees its budget.
         self.present.fetch_add(1, Ordering::Release);
-        Some(self.workers() + party)
+        self.workers() + party
+    }
+
+    /// The pool's thread that `lane` belongs to, or 0 for a guest's lane.
+    pub(crate) fn thread_of(&self, lane: usize) -> usize {
+        match lane.checked_sub(self.workers()) {
+            None => lane,
+            Some(party) => party.saturating_sub(self.unowned),
+        }
     }
 
     /// Ends the call of the guest on `lane`. All its jobs have finished.

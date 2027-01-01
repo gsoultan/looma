@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: MIT
 
 use core::fmt;
+use std::any::Any;
 use std::env;
 use std::error::Error;
 use std::io;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use super::background::{Background, PanicHandler};
+use super::context;
 use super::registry::Registry;
 use super::{ThreadPool, global};
 use crate::sync::{Groups, SpinPolicy};
@@ -44,6 +47,7 @@ pub struct ThreadPoolBuilder {
     thread_name: Option<Arc<NameFn>>,
     start_handler: Option<Arc<HandlerFn>>,
     exit_handler: Option<Arc<HandlerFn>>,
+    panic_handler: Option<Arc<PanicHandler>>,
 }
 
 type NameFn = dyn Fn(usize) -> String + Send + Sync;
@@ -60,6 +64,7 @@ impl fmt::Debug for ThreadPoolBuilder {
             .field("thread_name", &self.thread_name.is_some())
             .field("start_handler", &self.start_handler.is_some())
             .field("exit_handler", &self.exit_handler.is_some())
+            .field("panic_handler", &self.panic_handler.is_some())
             .finish()
     }
 }
@@ -85,6 +90,7 @@ impl ThreadPoolBuilder {
             thread_name: None,
             start_handler: None,
             exit_handler: None,
+            panic_handler: None,
         }
     }
 
@@ -92,7 +98,8 @@ impl ThreadPoolBuilder {
     /// calling thread) is named `name(i)`. Defaults to `looma-{i}`.
     ///
     /// Names show up in debuggers, profilers and panic messages. They are
-    /// made once, when the pool is built.
+    /// made once, when the thread is started. Number 0 is the thread that
+    /// [`ThreadPool::spawn`] starts in the caller's place.
     ///
     /// ```
     /// let pool = looma::ThreadPool::builder()
@@ -113,7 +120,8 @@ impl ThreadPoolBuilder {
 
     /// Runs `handler(i)` on worker `i` when it starts, before it takes
     /// part in any parallel call. Use it to set up thread-local state,
-    /// register the thread with a profiler, or set its priority.
+    /// register the thread with a profiler, or set its priority. It also
+    /// runs, with 0, on the thread that [`ThreadPool::spawn`] starts.
     ///
     /// The handler must not panic: a panic aborts the process, since the
     /// pool cannot run without the worker.
@@ -128,6 +136,33 @@ impl ThreadPoolBuilder {
     /// The handler must not panic: a panic aborts the process.
     pub fn exit_handler(mut self, handler: impl Fn(usize) + Send + Sync + 'static) -> Self {
         self.exit_handler = Some(Arc::new(handler));
+        self
+    }
+
+    /// Calls `handler` with the payload of every panic in a task started
+    /// with [`ThreadPool::spawn`], on the thread that ran the task.
+    ///
+    /// Without a handler, such a panic aborts the process, because nobody
+    /// waits for the task and could be told. So does a panic in the handler.
+    /// All other parallel calls pass panics on to their caller instead.
+    ///
+    /// ```
+    /// use std::sync::mpsc;
+    ///
+    /// let (sender, receiver) = mpsc::channel();
+    /// let pool = looma::ThreadPool::builder()
+    ///     .num_threads(2)
+    ///     .panic_handler(move |_| sender.send("a task failed").unwrap())
+    ///     .build()?;
+    /// pool.spawn(|| panic!("this message goes to the panic hook as usual"));
+    /// assert_eq!(receiver.recv(), Ok("a task failed"));
+    /// # Ok::<(), looma::BuildError>(())
+    /// ```
+    pub fn panic_handler(
+        mut self,
+        handler: impl Fn(Box<dyn Any + Send>) + Send + Sync + 'static,
+    ) -> Self {
+        self.panic_handler = Some(Arc::new(handler));
         self
     }
 
@@ -227,46 +262,70 @@ impl ThreadPoolBuilder {
             .or_else(|| thread::available_parallelism().ok())
             .map_or(1, NonZeroUsize::get);
         let cores = CoreIds::detect(self.pin_threads, &self.cores, participants);
-        let registry = Arc::new(Registry::new(
+        let background = {
+            let builder = self.clone();
+            Background::new(
+                // Not pinned, like the calling threads it stands in for.
+                Box::new(move |registry| builder.start_thread(registry, 0, None)),
+                self.panic_handler.clone(),
+            )
+        };
+        let registry = Registry::new(
             participants,
             self.spin,
             cores.nodes(participants),
-        ));
+            background,
+        );
 
         let mut pool = ThreadPool {
             registry,
             workers: Vec::with_capacity(participants - 1),
         };
         for index in 1..participants {
-            let registry = Arc::clone(&pool.registry);
-            let core = cores.get(index);
-            let name = match &self.thread_name {
-                Some(name) => name(index),
-                None => format!("looma-{index}"),
-            };
-            let mut thread = thread::Builder::new().name(name);
-            if let Some(bytes) = self.stack_size {
-                thread = thread.stack_size(bytes);
-            }
-            let start = self.start_handler.clone();
-            let exit = self.exit_handler.clone();
-            let spawned = thread.spawn(move || {
-                CoreIds::pin(core);
-                if let Some(start) = start {
-                    run_handler(&*start, index);
-                }
-                registry.worker_main(index);
-                if let Some(exit) = exit {
-                    run_handler(&*exit, index);
-                }
-            });
-            match spawned {
+            match self.start_thread(Arc::clone(&pool.registry), index, cores.get(index)) {
                 Ok(handle) => pool.workers.push(handle),
                 // Dropping `pool` stops and joins the workers spawned so far.
                 Err(error) => return Err(BuildError::Spawn(error)),
             }
         }
         Ok(pool)
+    }
+
+    /// Starts worker `index`, or the thread that stands in for the caller
+    /// if that is 0.
+    fn start_thread(
+        &self,
+        registry: Arc<Registry>,
+        index: usize,
+        core: Option<usize>,
+    ) -> io::Result<JoinHandle<()>> {
+        let name = match &self.thread_name {
+            Some(name) => name(index),
+            None => format!("looma-{index}"),
+        };
+        let mut thread = thread::Builder::new().name(name);
+        if let Some(bytes) = self.stack_size {
+            thread = thread.stack_size(bytes);
+        }
+        let start = self.start_handler.clone();
+        let exit = self.exit_handler.clone();
+        thread.spawn(move || {
+            CoreIds::pin(core);
+            if let Some(start) = start {
+                run_handler(&*start, index);
+            }
+            if index == 0 {
+                registry.stand_in_main();
+            } else {
+                registry.worker_main(index);
+            }
+            if let Some(exit) = exit {
+                run_handler(&*exit, index);
+            }
+            // Destructors of thread-local variables run after this, when the
+            // registry may be gone.
+            context::unmark_worker_thread();
+        })
     }
 
     /// Builds the pool and installs it as the global pool used by the free

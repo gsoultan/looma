@@ -90,20 +90,37 @@ mod loom_cells {
 /// this thread right now: the pool of the innermost enclosing
 /// [`ThreadPool::install`] or parallel closure, otherwise the global pool.
 pub(crate) fn with_current<R>(f: impl FnOnce(&ThreadPool) -> R) -> R {
+    with_enclosing(|pool| match pool {
+        Some(pool) => f(pool),
+        None => f(global::get()),
+    })
+}
+
+/// Like [`with_current`], but passes `None` instead of the global pool if
+/// the current thread is not running anything for a pool.
+pub(crate) fn with_enclosing<R>(f: impl FnOnce(Option<&ThreadPool>) -> R) -> R {
     if let Some(pool) = INSTALLED.get() {
         // SAFETY: `install` keeps the pool borrowed for as long as the
         // marker is set, and clears it before returning or unwinding.
-        return f(unsafe { pool.as_ref() });
+        return f(Some(unsafe { pool.as_ref() }));
     }
     if let Some(participant) = CURRENT.get() {
         // SAFETY: user code only runs on a marked thread while that thread
-        // takes part in a round or a guest's call (see
-        // `Participant::registry`), so the registry is alive, and `f`
-        // returns before that call can, because the call waits for this
-        // thread.
-        return f(unsafe { participant.registry.as_ref().owner() });
+        // takes part in a round or a guest's call or runs a task (see
+        // `Participant::registry`). The registry is alive until that ends,
+        // and `f` returns before.
+        return f(Some(unsafe { participant.registry.as_ref().handle() }));
     }
-    f(global::get())
+    f(None)
+}
+
+/// Whether `pool` is the one made current by [`ThreadPool::install`].
+pub(crate) fn is_installed(pool: &ThreadPool) -> bool {
+    INSTALLED.get().is_some_and(|installed| {
+        // SAFETY: as in `with_enclosing`.
+        let installed = unsafe { installed.as_ref() };
+        core::ptr::eq(installed.registry(), pool.registry())
+    })
 }
 
 impl ThreadPool {
@@ -188,6 +205,11 @@ pub(crate) fn mark_worker_thread(registry: &Registry, index: usize) {
         registry: NonNull::from(registry),
         index,
     }));
+}
+
+/// Undoes [`mark_worker_thread`], before the thread lets go of the registry.
+pub(crate) fn unmark_worker_thread() {
+    CURRENT.set(None);
 }
 
 /// Marks the current thread as participant `index` of `registry` until

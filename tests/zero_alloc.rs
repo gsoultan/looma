@@ -88,6 +88,9 @@ fn iterators(pool: &looma::ThreadPool, data: &mut [u64], collected: &mut Vec<u64
         data.par_iter()
             .map(|x| x.wrapping_add(1))
             .collect_into_vec(collected);
+        black_box(collected.par_drain(10..).sum::<u64>());
+        black_box(data.par_iter().positions(|x| x % 7 == 0).sum::<usize>());
+        black_box(data.par_iter().with_max_len(64).max());
         let needle_ok = data[data.len() / 3];
         data.par_sort_unstable();
         data.par_sort_unstable_by(|a, b| b.cmp(a));
@@ -256,6 +259,37 @@ fn beside_another_caller(pool: &looma::ThreadPool, data: &[u64]) -> usize {
     })
 }
 
+/// Spawns tasks on a pool whose only thread for them is busy, so that all of
+/// them wait in the queue, and runs them. Returns how often that allocated.
+fn background_tasks(pool: &looma::ThreadPool, tasks: u64) -> usize {
+    use std::sync::atomic::AtomicBool;
+
+    static GO: AtomicBool = AtomicBool::new(false);
+    static RAN: AtomicU64 = AtomicU64::new(0);
+    let wait_until = |done: &dyn Fn() -> bool| {
+        while !done() {
+            std::thread::yield_now();
+        }
+    };
+    GO.store(false, Ordering::Release);
+    RAN.store(0, Ordering::Release);
+    allocations_during(|| {
+        // Captures nothing, so its box needs no memory.
+        pool.spawn(|| {
+            while !GO.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
+        for i in 1..=tasks {
+            pool.spawn(move || {
+                RAN.fetch_add(i, Ordering::Release);
+            });
+        }
+        GO.store(true, Ordering::Release);
+        wait_until(&|| RAN.load(Ordering::Acquire) == tasks * (tasks + 1) / 2);
+    })
+}
+
 fn main() {
     let pool = looma::ThreadPool::builder().num_threads(4).build().unwrap();
     let mut data: Vec<u64> = (0..140_000).collect();
@@ -285,6 +319,7 @@ fn main() {
             }
         }));
         black_box(pool.install(looma::current_num_threads));
+        black_box(pool.install(looma::current_thread_index));
 
         pool.for_each_index(0..10_000, |i| {
             counter.fetch_add(i as u64, Ordering::Relaxed);
@@ -337,6 +372,14 @@ fn main() {
     assert_eq!(
         allocations, 0,
         "calls beside another caller allocated {allocations} times"
+    );
+    let single = looma::ThreadPool::builder().num_threads(1).build().unwrap();
+    // Starts the thread and lets the queue grow.
+    background_tasks(&single, 1000);
+    let allocations = background_tasks(&single, 1000);
+    assert_eq!(
+        allocations, 1000,
+        "1000 spawned tasks allocated {allocations} times"
     );
     println!(
         "zero_alloc: ok (0 allocations across 200 rounds of every non-allocating API, also beside another caller, including parallel iterators, sorts, early exits, fallible consumers, cancellation, nested joins, nested loops, deterministic reductions and thread budgets)"

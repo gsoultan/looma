@@ -4,7 +4,7 @@
 use core::ops::Range;
 use core::slice;
 
-use crate::pool::{self, ThreadPool};
+use crate::pool::{self, PieceLen, ThreadPool};
 
 impl ThreadPool {
     /// Calls `f(i)` for every `i` in `range`, in parallel.
@@ -36,16 +36,16 @@ impl ThreadPool {
     where
         F: Fn(Range<usize>) + Sync,
     {
-        self.for_each_range_min(range, 1, f);
+        self.for_each_piece(range, PieceLen::ANY, f);
     }
 
-    /// [`for_each_range`](Self::for_each_range) with pieces of at least
-    /// `min_len` items.
-    pub(crate) fn for_each_range_min<F>(&self, range: Range<usize>, min_len: usize, f: F)
+    /// [`for_each_range`](Self::for_each_range) with pieces of a given
+    /// length.
+    pub(crate) fn for_each_piece<F>(&self, range: Range<usize>, piece_len: PieceLen, f: F)
     where
         F: Fn(Range<usize>) + Sync,
     {
-        self.split_min(range, min_len, &|| (), &|(), piece| f(piece), &|()| {});
+        self.split(range, piece_len, &|| (), &|(), piece| f(piece), &|()| {});
     }
 
     /// Calls `f` on every element of `items`, in parallel.

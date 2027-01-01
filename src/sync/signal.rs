@@ -55,6 +55,20 @@ impl EpochSignal {
         }
     }
 
+    /// Like [`notify_sleepers_after_fence`](Self::notify_sleepers_after_fence),
+    /// but wakes one sleeper only. Returns `false` if there was none.
+    ///
+    /// A sleeper that is on its way out already counts too. It has not
+    /// checked its condition since, so it is as good as woken.
+    pub(crate) fn notify_one_after_fence(&self) -> bool {
+        let sleeping = self.sleepers.load(Ordering::SeqCst) != 0;
+        if sleeping {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            futex::wake_one(&self.epoch);
+        }
+        sleeping
+    }
+
     /// Sleeps until [`notify_sleepers`](Self::notify_sleepers) is called,
     /// unless `ready()` already holds. May return spuriously.
     pub(crate) fn wait_unless(&self, ready: impl FnOnce() -> bool) {

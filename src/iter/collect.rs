@@ -227,7 +227,7 @@ where
     let buffer = SendPtr(unsafe { target.as_mut_ptr().add(offset) });
     let written = AtomicUsize::new(0);
     pool::with_current(|pool| {
-        pool.for_each_range_min(0..len, iter.min_len(Internal), |range: Range<usize>| {
+        pool.for_each_piece(0..len, iter.piece_len(Internal), |range: Range<usize>| {
             let (start, room) = (range.start, range.len());
             // SAFETY: the pool passes every index exactly once, and `iter`
             // is borrowed from the consumer that owns it.
@@ -282,9 +282,9 @@ where
     I::Item: Send,
 {
     let mut runs: Vec<Run<I::Item>> = pool::with_current(|pool| {
-        pool.fold_reduce_min(
+        pool.fold_reduce_pieces(
             0..iter.base_len(Internal),
-            iter.min_len(Internal),
+            iter.piece_len(Internal),
             Vec::new,
             |mut runs: Vec<Run<I::Item>>, range| {
                 // SAFETY: `fold_reduce` passes every index exactly once,

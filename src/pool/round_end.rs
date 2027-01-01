@@ -65,7 +65,7 @@ impl Registry {
             if self.stealing.all_finished() {
                 return Finish::Done;
             }
-            if self.guests.want_help() {
+            if self.want_help() {
                 match self.help_guest(me, Place::Inside(round)) {
                     Place::Inside(_) => continue,
                     Place::Between(last) => return Finish::CountedOut(last),
@@ -73,7 +73,7 @@ impl Registry {
             }
             let idle = IdleTimer::start();
             let mut counted_out = false;
-            let work_available = || self.stealing.work_available(me) || self.guests.want_help();
+            let work_available = || self.stealing.work_available(me) || self.want_help();
             if !self
                 .spin
                 .spin_until(|| self.stealing.all_finished() || work_available())

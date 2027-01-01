@@ -64,6 +64,7 @@ mod bridge;
 mod chunk_by;
 mod collect;
 mod collections;
+mod moving;
 mod sort;
 mod sources;
 mod text;
@@ -75,20 +76,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use adapters::Prototype;
 pub use adapters::{
     Chain, Cloned, Copied, Enumerate, Filter, FilterMap, FlatMap, FlatMapIter, Flatten,
-    FlattenIter, Fold, FoldWith, Inspect, ItemChunks, Map, MapInit, MapWith, MinLen, Rev, Skip,
-    StepBy, Take, TryFold, TryFoldWith, Update, WithCancel, Zip,
+    FlattenIter, Fold, FoldWith, Inspect, ItemChunks, Map, MapInit, MapWith, MaxLen, MinLen,
+    Positions, Rev, Skip, StepBy, Take, TryFold, TryFoldWith, Update, WithCancel, Zip,
 };
 pub use bridge::{IterBridge, ParallelBridge};
 pub use chunk_by::ChunkBy;
 pub use collect::{FromParallelIterator, ParallelExtend};
+pub use moving::{Drain, IntoIter, ParallelDrainFull, ParallelDrainRange};
 pub use sources::{
-    Chunks, ChunksMut, IntoIter, IntoParallelRefIterator, IntoParallelRefMutIterator, Iter,
-    IterMut, ParallelSlice, ParallelSliceMut, RangeIter, Windows,
+    Chunks, ChunksMut, IntoParallelRefIterator, IntoParallelRefMutIterator, Iter, IterMut,
+    ParallelSlice, ParallelSliceMut, RangeIter, Windows,
 };
 pub use text::{CharIndices, Chars, Lines, ParallelString, SplitWhitespace};
 
 use crate::CancelToken;
-use crate::pool;
+use crate::pool::{self, PieceLen};
 use sealed::Internal;
 
 /// Keeps the traits' internal methods out of reach of other crates.
@@ -176,11 +178,12 @@ pub trait ParallelIterator: Sized + Sync {
     #[doc(hidden)]
     fn base_len(&self, _: Internal) -> usize;
 
-    /// The smallest number of base indices worth handing to a thread as
-    /// one piece. Set by [`with_min_len`](IndexedParallelIterator::with_min_len).
+    /// How many base indices to hand to a thread at a time. Set by
+    /// [`with_min_len`](IndexedParallelIterator::with_min_len) and
+    /// [`with_max_len`](IndexedParallelIterator::with_max_len).
     #[doc(hidden)]
-    fn min_len(&self, _: Internal) -> usize {
-        1
+    fn piece_len(&self, _: Internal) -> PieceLen {
+        PieceLen::ANY
     }
 
     /// A sequential iterator over the items that come from the base
@@ -216,9 +219,9 @@ pub trait ParallelIterator: Sized + Sync {
         F: Fn(Self::Item) + Sync,
     {
         pool::with_current(|pool| {
-            pool.for_each_range_min(
+            pool.for_each_piece(
                 0..self.base_len(Internal),
-                self.min_len(Internal),
+                self.piece_len(Internal),
                 |range| {
                     // SAFETY: the pool passes every index exactly once.
                     let piece = unsafe { self.piece(Internal, range) };
@@ -1303,6 +1306,33 @@ pub trait IndexedParallelIterator: ParallelIterator {
         MinLen::new(self, min)
     }
 
+    /// Hands out at most `max` items at a time.
+    ///
+    /// By default a thread takes a 16th of its share of the items at a
+    /// time. That is fine unless a few of the items take far longer than
+    /// the rest: one thread may then hold several of them while the others
+    /// run out of work. With `with_max_len(1)` every item can go to another
+    /// thread, at the cost of one atomic operation per item.
+    ///
+    /// A minimum set with [`with_min_len`](Self::with_min_len) wins over a
+    /// smaller maximum. A call that runs on one thread only may take all
+    /// items at once.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let sizes = [1usize, 2, 1, 50_000, 60_000, 1, 2, 1];
+    /// let sums: Vec<usize> = sizes
+    ///     .par_iter()
+    ///     .with_max_len(1)
+    ///     .map(|&size| (0..size).sum())
+    ///     .collect();
+    /// assert_eq!(sums[3], 1_249_975_000);
+    /// ```
+    fn with_max_len(self, max: usize) -> MaxLen<Self> {
+        MaxLen::new(self, max)
+    }
+
     /// Keeps the first `n` items. Owned items after them are dropped.
     ///
     /// ```
@@ -1509,6 +1539,21 @@ pub trait IndexedParallelIterator: ParallelIterator {
         collect::exact_into(&self, target);
     }
 
+    /// The indices of the items for which `predicate` returns `true`.
+    ///
+    /// ```
+    /// use looma::prelude::*;
+    ///
+    /// let even: Vec<usize> = [3, 8, 1, 6].par_iter().positions(|x| x % 2 == 0).collect();
+    /// assert_eq!(even, [1, 3]);
+    /// ```
+    fn positions<P>(self, predicate: P) -> Positions<Self, P>
+    where
+        P: Fn(Self::Item) -> bool + Sync,
+    {
+        Positions::new(self, predicate)
+    }
+
     /// Returns the index of some item for which `predicate` returns
     /// `true`, stopping all threads soon after one is found.
     fn position_any<P>(self, predicate: P) -> Option<usize>
@@ -1614,9 +1659,9 @@ where
     T: Send,
 {
     pool::with_current(|pool| {
-        pool.fold_reduce_min(
+        pool.fold_reduce_pieces(
             0..iter.base_len(Internal),
-            iter.min_len(Internal),
+            iter.piece_len(Internal),
             identity,
             fold,
             reduce,
@@ -1666,9 +1711,9 @@ where
         (a, b) => a.or(b),
     };
     pool::with_current(|pool| {
-        pool.fold_reduce_min(
+        pool.fold_reduce_pieces(
             0..len,
-            iter.min_len(Internal),
+            iter.piece_len(Internal),
             || None,
             |mut best, range| {
                 let mut start = range.start;

@@ -10,6 +10,7 @@
 mod chunks;
 mod flatten;
 mod inspect;
+mod positions;
 mod try_fold;
 mod with;
 
@@ -18,12 +19,14 @@ use core::ops::Range;
 pub use chunks::ItemChunks;
 pub use flatten::{Flatten, FlattenIter};
 pub use inspect::{Inspect, Update};
+pub use positions::Positions;
 pub use try_fold::{TryFold, TryFoldWith};
 pub(super) use with::Prototype;
 pub use with::{FoldWith, MapWith};
 
 use super::{IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
 use crate::CancelToken;
+use crate::pool::PieceLen;
 
 /// The methods of [`ParallelIterator`] that adapters with one item of work
 /// per base index pass on to the field `base`.
@@ -33,8 +36,8 @@ macro_rules! forward_len {
             self.base.base_len(Internal)
         }
 
-        fn min_len(&self, _: Internal) -> usize {
-            self.base.min_len(Internal)
+        fn piece_len(&self, _: Internal) -> crate::pool::PieceLen {
+            self.base.piece_len(Internal)
         }
     };
 }
@@ -448,8 +451,12 @@ impl<A: IndexedParallelIterator, B: IndexedParallelIterator> ParallelIterator fo
         self.a.base_len(Internal).min(self.b.base_len(Internal))
     }
 
-    fn min_len(&self, _: Internal) -> usize {
-        self.a.min_len(Internal).max(self.b.min_len(Internal))
+    fn piece_len(&self, _: Internal) -> PieceLen {
+        let (a, b) = (self.a.piece_len(Internal), self.b.piece_len(Internal));
+        PieceLen {
+            min: a.min.max(b.min),
+            max: a.max.min(b.max),
+        }
     }
 
     unsafe fn piece(
@@ -522,8 +529,12 @@ impl<I: IndexedParallelIterator> ParallelIterator for MinLen<I> {
         self.base.base_len(Internal)
     }
 
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal).max(self.min)
+    fn piece_len(&self, _: Internal) -> PieceLen {
+        let len = self.base.piece_len(Internal);
+        PieceLen {
+            min: len.min.max(self.min),
+            ..len
+        }
     }
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
@@ -537,6 +548,58 @@ impl<I: IndexedParallelIterator> ParallelIterator for MinLen<I> {
 }
 
 impl<I: IndexedParallelIterator> IndexedParallelIterator for MinLen<I> {
+    forward_cuts!();
+
+    unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece_rev(Internal, range) }
+    }
+}
+
+/// See [`IndexedParallelIterator::with_max_len`].
+#[derive(Clone, Debug)]
+#[must_use = "parallel iterators do nothing until a consumer is called"]
+pub struct MaxLen<I> {
+    base: I,
+    max: usize,
+}
+
+impl<I> MaxLen<I> {
+    pub(super) fn new(base: I, max: usize) -> Self {
+        Self {
+            base,
+            max: max.max(1),
+        }
+    }
+}
+
+impl<I: IndexedParallelIterator> ParallelIterator for MaxLen<I> {
+    type Item = I::Item;
+    const EXACT: bool = I::EXACT;
+
+    fn base_len(&self, _: Internal) -> usize {
+        self.base.base_len(Internal)
+    }
+
+    fn piece_len(&self, _: Internal) -> PieceLen {
+        let len = self.base.piece_len(Internal);
+        PieceLen {
+            max: len.max.min(self.max),
+            ..len
+        }
+    }
+
+    unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
+        // SAFETY: forwarded from our caller.
+        unsafe { self.base.piece(Internal, range) }
+    }
+
+    fn into_seq(self, _: Internal) -> impl Iterator<Item = I::Item> {
+        self.base.into_seq(Internal)
+    }
+}
+
+impl<I: IndexedParallelIterator> IndexedParallelIterator for MaxLen<I> {
     forward_cuts!();
 
     unsafe fn piece_rev(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
@@ -655,8 +718,8 @@ impl<I: IndexedParallelIterator> ParallelIterator for StepBy<I> {
         self.base.base_len(Internal).div_ceil(self.step)
     }
 
-    fn min_len(&self, _: Internal) -> usize {
-        self.base.min_len(Internal).div_ceil(self.step)
+    fn piece_len(&self, _: Internal) -> PieceLen {
+        self.base.piece_len(Internal).div_ceil(self.step)
     }
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = I::Item> {
@@ -833,10 +896,14 @@ impl<A: ParallelIterator, B: ParallelIterator<Item = A::Item>> ParallelIterator 
             .expect("chain is too long for a parallel iterator")
     }
 
-    fn min_len(&self, _: Internal) -> usize {
+    fn piece_len(&self, _: Internal) -> PieceLen {
         // The smaller one, so that neither side is held back by a minimum
         // that was meant for the other.
-        self.a.min_len(Internal).min(self.b.min_len(Internal))
+        let (a, b) = (self.a.piece_len(Internal), self.b.piece_len(Internal));
+        PieceLen {
+            min: a.min.min(b.min),
+            max: a.max.min(b.max),
+        }
     }
 
     unsafe fn piece(&self, _: Internal, range: Range<usize>) -> impl Iterator<Item = A::Item> {
