@@ -504,6 +504,9 @@ feature).
 * `scripts/bench-regression.py`: runs the benchmarks of the last release
   and of the working tree in turns on one machine, and fails if one became
   more than 25% slower. The nightly workflow runs it.
+* `scripts/vs-rayon.py`: lists every benchmark against rayon's after
+  `cargo bench --bench vs_rayon`, the ones that rayon wins first. The nightly
+  workflow runs it too.
 * `cargo clippy --all-targets --all-features` with `clippy::pedantic` and
   `undocumented_unsafe_blocks` enabled in `Cargo.toml`.
 
@@ -515,7 +518,7 @@ Bump `version` in `Cargo.toml`, add the release to `CHANGELOG.md`, merge to
 `main`, then push a matching tag:
 
 ```sh
-git tag v0.5.0 && git push origin v0.5.0
+git tag v0.5.1 && git push origin v0.5.1
 ```
 
 The `Release` workflow checks that the tag matches `Cargo.toml`, runs the

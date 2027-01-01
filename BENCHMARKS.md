@@ -101,6 +101,48 @@ At 1M items the gap comes from splitting: rayon splits the iterator
 recursively down to small leaves, while each looma thread runs one long
 sequential iterator over its share and only steals when it runs dry.
 
+### 1M items on GitHub's machines (0.5.1)
+
+The tables above come from a VM with one thread per core. GitHub's runners
+have two cores with two threads each, where the speed of the loop itself
+counts for more, and there rayon was ahead of looma 0.5.0 on several loops
+over 1M items. Medians of three runs that alternate between the versions,
+all built with loops aligned to 64 bytes except 0.5.0:
+
+| Benchmark, 1M items | machine | rayon | looma 0.5.0 | looma 0.5.1 | 0.5.1 vs rayon |
+|---|---|---:|---:|---:|---:|
+| `map` + `collect` | EPYC 7763 | 129 µs | 250 µs | 109 µs | **1.18x faster** |
+| | EPYC 9V74 | 113 µs | 185 µs | 93.7 µs | **1.21x faster** |
+| | Xeon 8573C | 289 µs | 281 µs | 284 µs | tie |
+| `par_iter_mut().for_each` | EPYC 7763 | 146 µs | 203 µs | 95.2 µs | **1.54x faster** |
+| | EPYC 9V74 | 134 µs | 171 µs | 76.1 µs | **1.76x faster** |
+| | Xeon 8573C | 174 µs | 195 µs | 153 µs | **1.14x faster** |
+| `chain` + `map` + `collect` | EPYC 7763 | 132 µs | 513 µs | 108 µs | **1.23x faster** |
+| | EPYC 9V74 | 116 µs | 416 µs | 93.6 µs | **1.24x faster** |
+| | Xeon 8573C | 291 µs | 501 µs | 286 µs | tie |
+| `rev` + `map` + `collect` | EPYC 7763 | 223 µs | 373 µs | 202 µs | 1.10x faster |
+| | EPYC 9V74 | 193 µs | 282 µs | 170 µs | **1.14x faster** |
+| | Xeon 8573C | 284 µs | 379 µs | 284 µs | tie |
+| `flat_map` + `sum` (rayon: `flat_map_iter`) | EPYC 7763 | 665 µs | 1,111 µs | 595 µs | **1.12x faster** |
+| | EPYC 9V74 | 607 µs | 970 µs | 518 µs | **1.17x faster** |
+| | Xeon 8573C | 397 µs | 823 µs | 377 µs | tie |
+| nested loops, 2 rows x 1,000,000 | EPYC 7763 | 126 µs | 144 µs | 107 µs | **1.17x faster** |
+| | EPYC 9V74 | 104 µs | 109 µs | 84.0 µs | **1.24x faster** |
+| | Xeon 8573C | 257 µs | 280 µs | 258 µs | tie |
+| `filter` + `map` + `sum` | EPYC 7763 | 293 µs | 429 µs | 295 µs | tie |
+| | EPYC 9V74 | 234 µs | 324 µs | 266 µs | 1.14x slower |
+| | Xeon 8573C | 273 µs | 418 µs | 291 µs | tie |
+
+Alignment alone makes up to 30% difference in some of these loops, in both
+libraries, and depends on the program around them. Without it, `rev` +
+`collect` took 293 µs instead of 202 µs on the EPYC 7763, and `filter` + `map`
++ `sum` stayed up to 1.3 times slower than rayon's.
+
+What changed: `collect` and `for_each` ran loops that the compiler could not
+vectorize, and a loop over two rows used two threads only. The nightly
+workflow now lists every benchmark against rayon's
+(`scripts/vs-rayon.py`), so cases like these show.
+
 ### `flat_map`, `chain`, `rev` and `par_bridge`
 
 From a later run on the same kind of VM with Rust 1.97, with shorter
