@@ -232,6 +232,9 @@ where
             // SAFETY: the pool passes every index exactly once, and `iter`
             // is borrowed from the consumer that owns it.
             let items = unsafe { iter.piece(Internal, range) };
+            // Read once: the compiler cannot know that writing an item leaves
+            // the captured pointer alone, and would load it for each one.
+            let slots = buffer.get();
             // `fold`, not a `for` loop: adapters such as `chain` only get a
             // tight inner loop that way.
             let count = items.fold(0, |count, item| {
@@ -243,7 +246,7 @@ where
                 // only this crate can set), so `start + count` is in this
                 // piece's range. That is within `0..len` and belongs to no
                 // other piece: the slot is in bounds and written only here.
-                unsafe { buffer.get().add(start + count).write(item) };
+                unsafe { slots.add(start + count).write(item) };
                 count + 1
             });
             // Relaxed: read after the call returns, which happens after

@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [1, 2, 3, 4, 5]
+        run: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -25,9 +25,7 @@ jobs:
           build() { cargo bench --bench vs_rayon --no-run --target-dir target/$1 2>&1 | tail -1; cp $(ls target/$1/release/build/looma/*/out/vs_rayon-* target/$1/release/deps/vs_rayon-* 2>/dev/null | grep -v '\.' | head -1) bin-$1; }
           build new
           RUSTFLAGS="-C llvm-args=-align-loops=64" build aligned
-          sed -i 's/GRAINS_PER_PARTICIPANT: usize = 16/GRAINS_PER_PARTICIPANT: usize = 4/' src/sched/mod.rs; build grain4
-          sed -i 's/GRAINS_PER_PARTICIPANT: usize = 4/GRAINS_PER_PARTICIPANT: usize = 1/' src/sched/mod.rs; build grain1
           git checkout -q v0.5.0 -- src; build old
-          for i in 1 2 3; do for b in old new aligned grain4 grain1; do
-            CRITERION_HOME=/tmp/c ./bin-$b --bench --noplot --warm-up-time 0.3 --measurement-time 0.7 --sample-size 15 '(tall_2x1000000/(rayon|looma)|(par_iter/.*|par_iter_combining/[a-z_]*)/(looma|rayon|rayon_iter)/1000000|join/flat)' 2>/dev/null | grep "time:" -B1 | grep -v '^--' | tr -s ' \n' ' ' | sed 's/\] /\]\n/g' | awk -v b=$b '{print "R", $1,b,$5,$6}'
+          for i in 1 2 3; do for b in old new aligned; do
+            CRITERION_HOME=/tmp/c ./bin-$b --bench --noplot --warm-up-time 0.3 --measurement-time 0.7 --sample-size 15 '(tall_2x1000000/(rayon|looma)|map_f32_in_place/(looma|rayon)/|sum_u64/(looma|rayon)/|(par_iter/.*|par_iter_combining/[a-z_]*)/(looma|rayon|rayon_iter)/1000000|join/flat|batch)' 2>/dev/null | grep "time:" -B1 | grep -v '^--' | tr -s ' \n' ' ' | sed 's/\] /\]\n/g' | awk -v b=$b '{print "R", $1,b,$5,$6}'
           done; done

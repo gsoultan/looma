@@ -54,7 +54,10 @@ impl ThreadPool {
         T: Sync,
         F: Fn(&T) + Sync,
     {
-        self.for_each_range(0..items.len(), |piece| items[piece].iter().for_each(&f));
+        // `fold`: see `for_each_mut`.
+        self.for_each_range(0..items.len(), |piece| {
+            items[piece].iter().fold((), |(), item| f(item));
+        });
     }
 
     /// Calls `f` on every element of `items` with mutable access, in parallel.
@@ -73,7 +76,11 @@ impl ThreadPool {
         T: Send,
         F: Fn(&mut T) + Sync,
     {
-        self.for_each_subslice_mut(items, |_, piece| piece.iter_mut().for_each(&f));
+        // Not the slice iterator's own `for_each`: only the loop that `fold`
+        // runs is simple enough for the compiler to vectorize.
+        self.for_each_subslice_mut(items, |_, piece| {
+            piece.iter_mut().fold((), |(), item| f(item));
+        });
     }
 
     /// Calls `f(offset, piece)` on disjoint sub-slices that together cover

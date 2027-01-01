@@ -221,7 +221,10 @@ pub trait ParallelIterator: Sized + Sync {
                 self.min_len(Internal),
                 |range| {
                     // SAFETY: the pool passes every index exactly once.
-                    unsafe { self.piece(Internal, range) }.for_each(&f);
+                    let piece = unsafe { self.piece(Internal, range) };
+                    // Not `for_each`: on slices, only the loop that `fold`
+                    // runs is simple enough to be vectorized.
+                    piece.fold((), |(), item| f(item));
                 },
             );
         });

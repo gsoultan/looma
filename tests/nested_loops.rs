@@ -104,6 +104,31 @@ fn short_outer_loop_spreads_its_inner_loop_over_several_threads() {
     );
 }
 
+/// Threads that run the inner loops of an outer loop with two items.
+fn threads_used_by_two_long_rows(pool: &ThreadPool) -> usize {
+    let used = Mutex::new(HashSet::<ThreadId>::new());
+    pool.for_each_index(0..2, |_| {
+        pool.for_each_index(0..scaled(64, 8), |_| {
+            std::thread::sleep(Duration::from_millis(1));
+            used.lock().unwrap().insert(std::thread::current().id());
+        });
+    });
+    used.into_inner().unwrap().len()
+}
+
+#[test]
+fn threads_without_an_outer_item_help_with_the_inner_loops() {
+    let pool = pool(4);
+    assert!(threads_used_by_two_long_rows(&pool) > 2);
+}
+
+#[test]
+fn helpers_of_a_short_outer_loop_stay_within_the_budget() {
+    let pool = pool(4);
+    let used = looma::with_max_threads(2, || threads_used_by_two_long_rows(&pool));
+    assert!(used <= 2);
+}
+
 #[test]
 fn three_levels_mixed_with_join() {
     let pool = pool(4);
