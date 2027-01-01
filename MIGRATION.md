@@ -26,7 +26,7 @@ rayon's name:
 
 ```toml
 [dependencies]
-rayon = { package = "looma", version = "0.6" }
+rayon = { package = "looma", version = "0.7" }
 ```
 
 This is how three published crates (`tokei`, `fast_image_resize` and
@@ -55,7 +55,7 @@ use them before `filter`, `filter_map` or `flat_map`, not after.
 
 * **Only the calls that build something allocate.** `collect`,
   `par_extend`, `unzip`, `partition`, `chunks`, the stable sorts, `scope`,
-  `spawn`, and `par_iter()` and `par_drain()` on maps, sets, lists and heaps
+  `spawn`, `from_producer`, `from_unindexed`, and `par_iter()` and `par_drain()` on maps, sets, lists and heaps
   allocate; everything else
   makes no heap allocation. `collect::<Vec<_>>()` allocates the result once when
   the length is known up front (no `filter`, `filter_map` or `flat_map` in
@@ -94,9 +94,9 @@ use them before `filter`, `filter_map` or `flat_map`, not after.
   and only on threads that no parallel call needs at the moment. Dropping a
   `ThreadPool` waits for its tasks, where rayon lets them finish by
   themselves.
-* **The iterator traits are sealed.** You can use every adapter and
-  consumer, but not implement `ParallelIterator` for your own type.
-  Expose your data as a slice or an index range instead.
+* **You do not implement `ParallelIterator` yourself.** For a collection of
+  your own, implement one of the small traits in `looma::iter::plumbing`; see
+  [section 5](#5-iterators-over-your-own-collections).
 * **No blocking.** looma is for CPU-bound work. Do not block on I/O or
   locks held across parallel calls inside a closure.
 
@@ -113,9 +113,46 @@ use them before `filter`, `filter_map` or `flat_map`, not after.
 | `try_*` with a closure that returns an `Option` | Return a `Result`, for example with `ok_or(())` |
 | `spawn_fifo`, `scope_fifo` | `spawn` already is first in, first out; `scope` promises no order |
 | `yield_now`, `yield_local` | Nothing: do not wait for other tasks inside a task |
-| Implementing `ParallelIterator` | Not possible (the traits are sealed); build on slices or index ranges |
+| Implementing `ParallelIterator` | One of the traits in `looma::iter::plumbing`, see the next section |
+| Implementing `Consumer` and `Folder` | A chain of adapters; `inspect` sees every item that passes |
 
-## 5. Choosing the pool
+## 5. Iterators over your own collections
+
+In rayon you implement `ParallelIterator`, and often `Producer` as well. In
+looma you implement one trait, and a function turns it into an iterator:
+
+| With rayon you ... | With looma |
+|---|---|
+| forward `drive_unindexed` to an iterator after a `map` | `MapItem` for the function, and `map_items(iterator, function)` |
+| forward to a slice, or split shared data by index | `Source`, and `from_source(source)`. No lock, no allocation |
+| implement `Producer` and call `bridge` | Keep the `Producer` as it is, and call `from_producer(len, producer)` |
+| implement `UnindexedProducer` and call `bridge_unindexed` | Turn `fold_with` into `into_iter`, and call `from_unindexed(producer)` |
+| write a function that returns `impl ParallelIterator` | The same |
+
+Your `ParIter` struct becomes an alias. This is all there is to the mutable
+iterator of a vector whose `VecProducer` already implements `Producer`:
+
+```rust
+use looma::iter::plumbing::{FromProducer, from_producer};
+
+pub type ParIterMut<'a, T> = FromProducer<VecProducer<'a, T>>;
+
+impl<'a, T: Send> IntoParallelIterator for &'a mut MyVec<T> {
+    type Iter = ParIterMut<'a, T>;
+    type Item = &'a mut T;
+
+    fn into_par_iter(self) -> Self::Iter {
+        from_producer(self.len(), VecProducer::new(self))
+    }
+}
+```
+
+None of the traits needs `unsafe` code. A wrong length makes a `collect` panic,
+not write out of bounds. The parallel iterators of `im`, `rpds`, `dashmap` and
+`id-arena` were ported this way to try out the traits, and pass the tests that
+those crates have for them.
+
+## 6. Choosing the pool
 
 `LOOMA_NUM_THREADS` does what `RAYON_NUM_THREADS` does for rayon: it sets
 the default number of threads, unless the program sets one.

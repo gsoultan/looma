@@ -225,6 +225,96 @@ fn more_iterators(pool: &looma::ThreadPool, data: &[u64], deque: &VecDeque<u64>,
     });
 }
 
+/// Halves of a slice, for both traits that cut their data.
+struct Halves<'a>(&'a [u64]);
+
+impl<'a> looma::iter::plumbing::Producer for Halves<'a> {
+    type Item = &'a u64;
+    type IntoIter = std::slice::Iter<'a, u64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+
+    fn split_at(self, index: usize) -> (Self, Self) {
+        let (a, b) = self.0.split_at(index);
+        (Self(a), Self(b))
+    }
+}
+
+impl<'a> looma::iter::plumbing::UnindexedProducer for Halves<'a> {
+    type Item = &'a u64;
+
+    fn split(self) -> (Self, Option<Self>) {
+        let (a, b) = self.0.split_at(self.0.len() / 2);
+        (Self(a), Some(Self(b)))
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = &'a u64> {
+        self.0.iter()
+    }
+}
+
+/// Iterators over types from outside looma that do not allocate.
+fn own_iterators(pool: &looma::ThreadPool, data: &[u64]) {
+    use looma::iter::plumbing::{MapItem, Source, from_source, map_items};
+    use looma::prelude::*;
+
+    struct Shared<'a>(&'a [u64]);
+    impl Source for Shared<'_> {
+        type Item = u64;
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn items(&self, range: std::ops::Range<usize>) -> impl DoubleEndedIterator<Item = u64> {
+            self.0[range].iter().copied()
+        }
+    }
+    struct AddOne;
+    impl MapItem<u64> for AddOne {
+        type Output = u64;
+        fn map_item(&self, item: u64) -> u64 {
+            item.wrapping_add(1)
+        }
+    }
+    pool.install(|| {
+        black_box(from_source(Shared(data)).rev().skip(3).max());
+        black_box(map_items(from_source(Shared(data)), AddOne).position_any(|x| x == 77));
+    });
+}
+
+/// Calls on a `Producer` and an `UnindexedProducer`, which allocate a few
+/// times each, however many items there are.
+fn cut_iterators(pool: &looma::ThreadPool, data: &[u64]) {
+    use looma::iter::plumbing::{from_producer, from_unindexed};
+    use looma::prelude::*;
+
+    let threads = pool.num_threads();
+    // One per lock where std's `Mutex` needs a heap allocation.
+    let locks = if cfg!(target_vendor = "apple") {
+        threads * 16 + 1
+    } else {
+        0
+    };
+    pool.install(|| {
+        let allocations = allocations_during(|| {
+            black_box(from_producer(data.len(), Halves(data)).max());
+        });
+        // One per thread for its parts, which may grow, and two for the list.
+        assert!(
+            allocations <= 2 * threads + 2 + locks,
+            "Producer allocated {allocations} times"
+        );
+        let allocations = allocations_during(|| {
+            black_box(from_unindexed(Halves(data)).max());
+        });
+        assert!(
+            allocations <= 4 + locks,
+            "UnindexedProducer allocated {allocations} times"
+        );
+    });
+}
+
 /// Calls made while another thread has the pool, which idle workers join.
 /// Returns how often they allocated.
 fn beside_another_caller(pool: &looma::ThreadPool, data: &[u64]) -> usize {
@@ -312,6 +402,7 @@ fn main() {
     let mut workload = || {
         iterators(&pool, &mut data, &mut collected);
         more_iterators(&pool, &data, &deque, &text);
+        own_iterators(&pool, &data);
         token.reset();
         black_box(pool.for_each_range_cancellable(0..50_000, &token, |piece| {
             if piece.contains(&20_000) {
@@ -373,6 +464,8 @@ fn main() {
         allocations, 0,
         "calls beside another caller allocated {allocations} times"
     );
+    cut_iterators(&pool, &data[..1000]);
+    cut_iterators(&pool, &data);
     let single = looma::ThreadPool::builder().num_threads(1).build().unwrap();
     // Starts the thread and lets the queue grow.
     background_tasks(&single, 1000);

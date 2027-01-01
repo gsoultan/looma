@@ -12,7 +12,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
+use super::{Exact, IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
 
 /// `par_drain(range)`: moves a range of items out of a collection that
 /// keeps the others and its buffer.
@@ -206,7 +206,7 @@ macro_rules! moves_items {
 
         impl<$($life,)? T: Send> ParallelIterator for $name<$($life,)? T> {
             type Item = T;
-            const EXACT: bool = true;
+            const EXACT: Exact = Exact::Yes;
 
             fn base_len(&self, _: Internal) -> usize {
                 self.items.len

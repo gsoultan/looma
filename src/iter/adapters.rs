@@ -24,7 +24,7 @@ pub use try_fold::{TryFold, TryFoldWith};
 pub(super) use with::Prototype;
 pub use with::{FoldWith, MapWith};
 
-use super::{IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
+use super::{Exact, IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
 use crate::CancelToken;
 use crate::pool::PieceLen;
 
@@ -81,7 +81,7 @@ where
     F: Fn(I::Item) -> R + Sync,
 {
     type Item = R;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     forward_len!();
 
@@ -130,7 +130,7 @@ where
     F: Fn(&mut S, I::Item) -> R + Sync,
 {
     type Item = R;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     forward_len!();
 
@@ -286,7 +286,7 @@ where
     T: Copy + 'a,
 {
     type Item = T;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     forward_len!();
 
@@ -332,7 +332,7 @@ where
     T: Clone + 'a,
 {
     type Item = T;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     forward_len!();
 
@@ -381,7 +381,7 @@ impl<I> Enumerate<I> {
 
 impl<I: IndexedParallelIterator> ParallelIterator for Enumerate<I> {
     type Item = (usize, I::Item);
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     forward_len!();
 
@@ -445,7 +445,7 @@ impl<A: IndexedParallelIterator, B: IndexedParallelIterator> Zip<A, B> {
 
 impl<A: IndexedParallelIterator, B: IndexedParallelIterator> ParallelIterator for Zip<A, B> {
     type Item = (A::Item, B::Item);
-    const EXACT: bool = A::EXACT && B::EXACT;
+    const EXACT: Exact = A::EXACT.and(B::EXACT);
 
     fn base_len(&self, _: Internal) -> usize {
         self.a.base_len(Internal).min(self.b.base_len(Internal))
@@ -523,7 +523,7 @@ impl<I> MinLen<I> {
 
 impl<I: IndexedParallelIterator> ParallelIterator for MinLen<I> {
     type Item = I::Item;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     fn base_len(&self, _: Internal) -> usize {
         self.base.base_len(Internal)
@@ -575,7 +575,7 @@ impl<I> MaxLen<I> {
 
 impl<I: IndexedParallelIterator> ParallelIterator for MaxLen<I> {
     type Item = I::Item;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     fn base_len(&self, _: Internal) -> usize {
         self.base.base_len(Internal)
@@ -624,7 +624,7 @@ impl<I: IndexedParallelIterator> Take<I> {
 
 impl<I: IndexedParallelIterator> ParallelIterator for Take<I> {
     type Item = I::Item;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     forward_len!();
 
@@ -663,7 +663,7 @@ impl<I: IndexedParallelIterator> Skip<I> {
 
 impl<I: IndexedParallelIterator> ParallelIterator for Skip<I> {
     type Item = I::Item;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     forward_len!();
 
@@ -712,7 +712,7 @@ impl<I: ParallelIterator> StepBy<I> {
 
 impl<I: IndexedParallelIterator> ParallelIterator for StepBy<I> {
     type Item = I::Item;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     fn base_len(&self, _: Internal) -> usize {
         self.base.base_len(Internal).div_ceil(self.step)
@@ -790,7 +790,7 @@ impl<I: IndexedParallelIterator> Rev<I> {
 
 impl<I: IndexedParallelIterator> ParallelIterator for Rev<I> {
     type Item = I::Item;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     forward_len!();
 
@@ -887,7 +887,7 @@ impl<A: ParallelIterator, B: ParallelIterator<Item = A::Item>> Chain<A, B> {
 
 impl<A: ParallelIterator, B: ParallelIterator<Item = A::Item>> ParallelIterator for Chain<A, B> {
     type Item = A::Item;
-    const EXACT: bool = A::EXACT && B::EXACT;
+    const EXACT: Exact = A::EXACT.and(B::EXACT);
 
     fn base_len(&self, _: Internal) -> usize {
         self.a

@@ -9,7 +9,7 @@ use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::{Internal, IntoParallelIterator, ParallelIterator};
+use super::{Exact, Internal, IntoParallelIterator, ParallelIterator};
 use crate::{CancelToken, pool};
 
 /// Conversion from a [`ParallelIterator`], used by
@@ -27,13 +27,12 @@ impl<T: Send> FromParallelIterator<T> for Vec<T> {
         I: IntoParallelIterator<Item = T>,
     {
         let iter = iter.into_par_iter();
-        if I::Iter::EXACT {
-            let mut vec = Vec::new();
-            exact_into(&iter, &mut vec);
-            vec
-        } else {
-            in_runs(&iter)
+        if I::Iter::EXACT == Exact::No {
+            return in_runs(&iter);
         }
+        let mut vec = Vec::new();
+        exact_into(&iter, &mut vec);
+        vec
     }
 }
 
@@ -59,11 +58,10 @@ impl<T: Send> ParallelExtend<T> for Vec<T> {
         I: IntoParallelIterator<Item = T>,
     {
         let iter = iter.into_par_iter();
-        if I::Iter::EXACT {
-            exact_append(&iter, self);
+        if I::Iter::EXACT == Exact::No {
+            self.append(&mut in_runs(&iter));
         } else {
-            let mut items = in_runs(&iter);
-            self.append(&mut items);
+            exact_append(&iter, self);
         }
     }
 }
@@ -238,14 +236,17 @@ where
             // `fold`, not a `for` loop: adapters such as `chain` only get a
             // tight inner loop that way.
             let count = items.fold(0, |count, item| {
-                // Not checked in release builds, where it would keep simple
-                // loops from being vectorized.
-                debug_assert!(count < room, "a piece yielded more items than its length");
-                // SAFETY: an exact iterator yields at most one item per
-                // index of the piece (see `ParallelIterator::EXACT`, which
-                // only this crate can set), so `start + count` is in this
-                // piece's range. That is within `0..len` and belongs to no
-                // other piece: the slot is in bounds and written only here.
+                // Not checked for looma's own iterators in release builds,
+                // where it would keep simple loops from being vectorized.
+                if cfg!(debug_assertions) || I::EXACT != Exact::Yes {
+                    assert!(count < room, "a piece yielded more items than its length");
+                }
+                // SAFETY: `count < room`: either that was just checked, or
+                // the iterator is `Exact::Yes`, which only this crate can
+                // set and which promises one item per index. So
+                // `start + count` is in this piece's range. That is within
+                // `0..len` and belongs to no other piece: the slot is in
+                // bounds and written only here.
                 unsafe { slots.add(start + count).write(item) };
                 count + 1
             });

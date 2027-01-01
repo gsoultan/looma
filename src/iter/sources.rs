@@ -8,7 +8,9 @@ use core::ops::{Range, RangeInclusive};
 use core::ptr::NonNull;
 use core::slice;
 
-use super::{ChunkBy, IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator};
+use super::{
+    ChunkBy, Exact, IndexedParallelIterator, Internal, IntoParallelIterator, ParallelIterator,
+};
 
 /// `par_iter()` for anything whose shared reference converts into a
 /// parallel iterator: slices, `Vec`s, arrays.
@@ -335,7 +337,7 @@ impl<T> Clone for Iter<'_, T> {
 
 impl<'a, T: Sync> ParallelIterator for Iter<'a, T> {
     type Item = &'a T;
-    const EXACT: bool = true;
+    const EXACT: Exact = Exact::Yes;
 
     fn base_len(&self, _: Internal) -> usize {
         self.slice.len()
@@ -456,7 +458,7 @@ pub struct IterMut<'a, T> {
 
 impl<'a, T: Send> ParallelIterator for IterMut<'a, T> {
     type Item = &'a mut T;
-    const EXACT: bool = true;
+    const EXACT: Exact = Exact::Yes;
 
     fn base_len(&self, _: Internal) -> usize {
         self.slice.len
@@ -550,7 +552,7 @@ fn chunk_items(range: &Range<usize>, chunk_size: usize, len: usize) -> Range<usi
 
 impl<'a, T: Sync> ParallelIterator for Chunks<'a, T> {
     type Item = &'a [T];
-    const EXACT: bool = true;
+    const EXACT: Exact = Exact::Yes;
 
     fn base_len(&self, _: Internal) -> usize {
         self.slice.len().div_ceil(self.chunk_size)
@@ -615,7 +617,7 @@ impl<'a, T> Windows<'a, T> {
 
 impl<'a, T: Sync> ParallelIterator for Windows<'a, T> {
     type Item = &'a [T];
-    const EXACT: bool = true;
+    const EXACT: Exact = Exact::Yes;
 
     fn base_len(&self, _: Internal) -> usize {
         (self.slice.len() + 1).saturating_sub(self.size)
@@ -657,7 +659,7 @@ pub struct ChunksMut<'a, T> {
 
 impl<'a, T: Send> ParallelIterator for ChunksMut<'a, T> {
     type Item = &'a mut [T];
-    const EXACT: bool = true;
+    const EXACT: Exact = Exact::Yes;
 
     fn base_len(&self, _: Internal) -> usize {
         self.slice.len.div_ceil(self.chunk_size)
@@ -729,7 +731,7 @@ macro_rules! range_iter {
 
         impl ParallelIterator for RangeIter<$int> {
             type Item = $int;
-            const EXACT: bool = true;
+            const EXACT: Exact = Exact::Yes;
 
             fn base_len(&self, _: Internal) -> usize {
                 self.len

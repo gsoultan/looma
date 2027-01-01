@@ -5,7 +5,7 @@
 
 use core::ops::Range;
 
-use super::{IndexedParallelIterator, Internal, ParallelIterator};
+use super::{Exact, IndexedParallelIterator, Internal, ParallelIterator};
 
 /// See [`ParallelIterator::inspect`].
 #[derive(Clone, Debug)]
@@ -27,7 +27,7 @@ where
     F: Fn(&I::Item) + Sync,
 {
     type Item = I::Item;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     super::forward_len!();
 
@@ -82,7 +82,7 @@ where
     F: Fn(&mut I::Item) + Sync,
 {
     type Item = I::Item;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     super::forward_len!();
 

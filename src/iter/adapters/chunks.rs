@@ -5,7 +5,7 @@
 
 use core::ops::Range;
 
-use super::{IndexedParallelIterator, Internal, ParallelIterator, PieceLen};
+use super::{Exact, IndexedParallelIterator, Internal, ParallelIterator, PieceLen};
 
 /// See [`IndexedParallelIterator::chunks`].
 #[derive(Clone, Debug)]
@@ -31,7 +31,7 @@ impl<I: IndexedParallelIterator> ItemChunks<I> {
 
 impl<I: IndexedParallelIterator> ParallelIterator for ItemChunks<I> {
     type Item = Vec<I::Item>;
-    const EXACT: bool = I::EXACT;
+    const EXACT: Exact = I::EXACT;
 
     fn base_len(&self, _: Internal) -> usize {
         self.base.base_len(Internal).div_ceil(self.size)
